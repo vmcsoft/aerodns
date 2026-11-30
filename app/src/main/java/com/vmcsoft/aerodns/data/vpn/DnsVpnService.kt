@@ -128,7 +128,12 @@ class DnsVpnService : VpnService() {
                             DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Established(config, currentHealth, controlPolicy))
                         }
                     } else if (requestId == null || currentDnsConfig?.connectionRequestId == requestId || !isRunning) {
-                        stopVpn(clearRecovery = !intent.getBooleanExtra(EXTRA_PRESERVE_RECOVERY, false))
+                        // Repository stops carry a recovery policy or a cleanup request ID.
+                        // An unqualified stop comes from the notification action.
+                        stopVpn(
+                            clearRecovery = !intent.getBooleanExtra(EXTRA_PRESERVE_RECOVERY, false),
+                            externalStop = requestId == null && !intent.hasExtra(EXTRA_PRESERVE_RECOVERY)
+                        )
                     } else currentDnsConfig?.let(::updateForegroundNotification)
                 }
                 null, SERVICE_INTERFACE -> {
@@ -289,7 +294,8 @@ class DnsVpnService : VpnService() {
     private fun stopVpn(
         clearRecovery: Boolean = true,
         stopService: Boolean = true,
-        emitEvent: Boolean = true
+        emitEvent: Boolean = true,
+        externalStop: Boolean = false
     ) {
         val stoppedConfig = currentDnsConfig
         try {
@@ -315,7 +321,7 @@ class DnsVpnService : VpnService() {
                 // A newer start may already be queued in ActivityManager, before
                 // onStartCommand receives it. Never destroy that pending connection.
                 if (stopService) stopSelfResult(lastStartId)
-                if (emitEvent) DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Stopped(stoppedConfig))
+                if (emitEvent) DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Stopped(stoppedConfig, externalStop))
             }
         }
     }
@@ -499,8 +505,8 @@ class DnsVpnService : VpnService() {
 
     override fun onRevoke() {
         // Android may invoke onRevoke off the main thread; serialize with start commands.
-        if (Looper.myLooper() == Looper.getMainLooper()) stopVpn()
-        else Handler(Looper.getMainLooper()).post { stopVpn() }
+        if (Looper.myLooper() == Looper.getMainLooper()) stopVpn(externalStop = true)
+        else Handler(Looper.getMainLooper()).post { stopVpn(externalStop = true) }
     }
 
     private inline fun <reified T : Serializable> Intent.serializableExtra(key: String): T? {

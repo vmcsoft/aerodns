@@ -38,6 +38,13 @@ class PreferencesDataStore @Inject constructor(
         }
     }
 
+    suspend fun setSelectedResolver(id: String, protocol: DnsProtocol) {
+        context.dataStore.edit { preferences ->
+            preferences[SELECTED_DNS_ID] = id
+            preferences[SELECTED_DNS_PROTOCOL] = protocol.name
+        }
+    }
+
     val lastConnectedDnsId: Flow<String?> = context.dataStore.data
         .map { preferences -> preferences[LAST_CONNECTED_DNS_ID] }
 

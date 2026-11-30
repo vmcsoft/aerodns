@@ -1,6 +1,7 @@
 package com.vmcsoft.aerodns.domain.repository
 
 import com.vmcsoft.aerodns.domain.model.ConnectionState
+import com.vmcsoft.aerodns.domain.model.DnsProtocol
 import com.vmcsoft.aerodns.domain.model.DnsServer
 import kotlinx.coroutines.flow.StateFlow
 
@@ -11,6 +12,8 @@ interface VpnRepository {
     val connectionState: StateFlow<ConnectionState>
     suspend fun connect(server: DnsServer)
     suspend fun disconnect()
+    fun selectResolver(server: DnsServer, protocol: DnsProtocol, startIfDisconnected: Boolean = false)
+    suspend fun saveAndConnectResolver(protocol: DnsProtocol, save: suspend () -> DnsServer?): DnsServer?
     fun invalidateSpeedTestRestoration()
     suspend fun pauseForSpeedTest(): SpeedTestPause?
     suspend fun restoreAfterSpeedTest(pause: SpeedTestPause)

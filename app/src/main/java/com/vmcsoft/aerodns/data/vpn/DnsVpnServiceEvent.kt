@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 sealed class DnsVpnServiceEvent {
     data class Established(val config: DnsConnectionConfig, val health: DnsHealth = DnsHealth.Checking, val controlPolicy: VpnControlPolicy = VpnControlPolicy()) : DnsVpnServiceEvent()
     data class Failed(val config: DnsConnectionConfig?, val message: String) : DnsVpnServiceEvent()
-    data class Stopped(val config: DnsConnectionConfig?) : DnsVpnServiceEvent()
+    data class Stopped(val config: DnsConnectionConfig?, val externalStop: Boolean = false) : DnsVpnServiceEvent()
 }
 
 object DnsVpnServiceEvents {

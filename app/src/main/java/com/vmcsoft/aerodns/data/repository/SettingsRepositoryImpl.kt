@@ -31,6 +31,10 @@ class SettingsRepositoryImpl @Inject constructor(
         preferencesDataStore.setSelectedDnsProtocol(protocol)
     }
 
+    override suspend fun setSelectedResolver(id: String, protocol: DnsProtocol) {
+        preferencesDataStore.setSelectedResolver(id, protocol)
+    }
+
     override suspend fun getLastConnectedDnsId(): String? {
         return preferencesDataStore.lastConnectedDnsId.first()
     }
