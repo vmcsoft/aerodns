@@ -122,7 +122,48 @@ class NetworkMonitorTest {
         callback.captured.onAvailable(wifi)
         runCurrent()
         assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
-            NetworkState.Available(setOf(mobile, wifi))), states)
+            NetworkState.Available(setOf(mobile)), NetworkState.Available(setOf(mobile, wifi))), states)
+    }
+
+    @Test fun `a baseline network vanishing during registration reports its survivor once`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        // Two baseline networks; only mobile is still reported after registration.
+        every { manager.allNetworks } returnsMany listOf(arrayOf(mobile, wifi), arrayOf(mobile))
+        every { manager.registerNetworkCallback(any<NetworkRequest>(), capture(callback)) } answers {
+            secondArg<ConnectivityManager.NetworkCallback>().onAvailable(mobile)
+        }
+        val states = observe()
+        // A repeated survivor replay and capability noise are not further changes.
+        callback.captured.onAvailable(mobile)
+        callback.captured.onCapabilitiesChanged(mobile, mockk())
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
+            NetworkState.Available(setOf(mobile))), states)
+    }
+
+    @Test fun `survivor replays after a vanished baseline produce one handover`() = runTest {
+        val ethernet = mockk<Network>()
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        every { manager.allNetworks } returnsMany listOf(arrayOf(mobile, wifi, ethernet), arrayOf(mobile, ethernet))
+        val states = observe()
+        // Replays delivered after reconciliation: the first is the handover, the rest baseline.
+        callback.captured.onAvailable(mobile)
+        callback.captured.onAvailable(ethernet)
+        callback.captured.onLost(mobile)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile)),
+            NetworkState.Available(setOf(mobile, ethernet), initial = true),
+            NetworkState.Available(setOf(ethernet))), states)
+    }
+
+    @Test fun `a sole baseline network vanishing leaves loss followed by a real arrival`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        every { manager.allNetworks } returnsMany listOf(arrayOf(wifi), emptyArray<Network>())
+        val states = observe()
+        callback.captured.onAvailable(mobile)
+        callback.captured.onAvailable(mobile)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile))), states)
     }
 
     @Test fun `a network first seen after registration began is a real arrival`() = runTest {

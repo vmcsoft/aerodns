@@ -43,11 +43,18 @@ class NetworkMonitor @Inject constructor(
         // onAvailable. Those deliveries form the baseline; the first other membership
         // change ends it, so a later return of a baseline network is still a change.
         val registrationBaseline = validatedPhysicalNetworks().toMutableSet()
-        // Callbacks arrive on the connectivity thread; reconciliation runs on the collector.
+        // A baseline network that vanished before its replay never reports its loss, and the
+        // running interface may have been built on it. The next publication of survivors is
+        // then one handover; further survivor replays remain baseline.
+        var baselineVanished = false
+        // Callbacks arrive on the connectivity thread; registration and reconciliation run
+        // on the collector. Every membership change and publication holds this lock.
         val lock = Any()
         fun publish(initial: Boolean) {
+            val replay = initial && !(baselineVanished && networks.isNotEmpty())
             if (!initial) registrationBaseline.clear()
-            trySend(if (networks.isEmpty()) NetworkState.Lost else NetworkState.Available(networks.toSet(), initial))
+            if (!replay) baselineVanished = false
+            trySend(if (networks.isEmpty()) NetworkState.Lost else NetworkState.Available(networks.toSet(), replay))
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -77,22 +84,34 @@ class NetworkMonitor @Inject constructor(
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
-        publish(initial = true)
-        // Registration delivers onAvailable for existing matching networks too.
-        // Do not seed from activeNetwork: it may be the VPN itself.
-        connectivityManager.registerNetworkCallback(networkRequest, callback)
+        var registered = false
         try {
-            // A network lost before registration is never delivered, so its later return
-            // would otherwise look like a baseline replay. Only networks matching both
-            // before and after registration form the baseline; one first seen in the
-            // second snapshot arrived after observation began and is a real change.
+            // Callbacks wait until the baseline is reconciled, so none can be classified
+            // against a half-built baseline.
             synchronized(lock) {
-                registrationBaseline.retainAll(validatedPhysicalNetworks().toSet())
+                publish(initial = true)
+                // Registration delivers onAvailable for existing matching networks too.
+                // Do not seed from activeNetwork: it may be the VPN itself.
+                connectivityManager.registerNetworkCallback(networkRequest, callback)
+                registered = true
+                // A network lost before registration is never delivered, so its later return
+                // would otherwise look like a baseline replay. Only networks matching both
+                // before and after registration form the baseline; one first seen in the
+                // second snapshot arrived after observation began and is a real change.
+                // Replayed networks already left the baseline, so a removal here is a
+                // baseline network that vanished without a callback.
+                if (registrationBaseline.retainAll(validatedPhysicalNetworks().toSet())) {
+                    baselineVanished = true
+                    // Survivors already replayed were published as baseline; report them once.
+                    if (networks.isNotEmpty()) publish(initial = true)
+                }
             }
             awaitClose()
         } finally {
-            Log.d(TAG, "Unregistering network callback")
-            connectivityManager.unregisterNetworkCallback(callback)
+            if (registered) {
+                Log.d(TAG, "Unregistering network callback")
+                connectivityManager.unregisterNetworkCallback(callback)
+            }
         }
     }.distinctUntilChanged()
 

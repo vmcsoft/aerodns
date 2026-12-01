@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Network
 import android.util.Log
+import com.vmcsoft.aerodns.data.local.DnsProviderData
 import com.vmcsoft.aerodns.data.vpn.*
 import com.vmcsoft.aerodns.domain.model.*
 import com.vmcsoft.aerodns.domain.repository.*
@@ -120,6 +121,119 @@ class VpnRepositoryRestoredReconnectTest {
         val rebuilt = requireNotNull(active)
         assertNotEquals(record.connectionRequestId, rebuilt.connectionRequestId)
         return rebuilt
+    }
+
+    /** One validated handover onto [stack]; the replacement is also the written recovery record. */
+    private suspend fun TestScope.handover(stack: NetworkIpStack, record: DnsConnectionConfig): DnsConnectionConfig {
+        coEvery { capabilities.getActiveNetworkIpStack() } returns stack
+        commands.clear()
+        networks.emit(NetworkState.Available(setOf(mockk())))
+        stepReconnect()
+        val rebuilt = assertReplaced(record)
+        assertEquals(rebuilt, recovery)
+        return rebuilt
+    }
+
+    private val dualRestored = restored.copy(
+        upstreamAddresses = listOf("2001:db8::10", "2001:db8::11", "192.0.2.10", "192.0.2.11"))
+
+    @Test fun `save-only reorder cannot replace a family filtered by an earlier handover`() = runTest {
+        // Save-only edit: IPv4 reversed from the running record on both handovers.
+        coEvery { settings.getStoredResolver(profile.id) } returns
+            profile.copy(primary = "192.0.2.11", secondary = "192.0.2.10")
+        val repository = restoredRepository(dualRestored)
+
+        val ipv6Only = handover(NetworkIpStack.IPv6_ONLY, dualRestored)
+        assertEquals(listOf("2001:db8::10", "2001:db8::11"), ipv6Only.upstreamAddresses)
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, ipv6Only)
+
+        assertEquals(dualRestored.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        assertEquals(rebuilt, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `merged saved family stays in memory when a later handover filters it`() = runTest {
+        val repository = restoredRepository(restored)
+        // The matching profile supplies the IPv6 pair the IPv4-only record lacks.
+        val ipv6Only = handover(NetworkIpStack.IPv6_ONLY, restored)
+        assertEquals(listOf("2001:db8::10", "2001:db8::11"), ipv6Only.upstreamAddresses)
+
+        // A later save-only reorder cannot change the running intent's IPv4 priority.
+        coEvery { settings.getStoredResolver(profile.id) } returns
+            profile.copy(primary = "192.0.2.11", secondary = "192.0.2.10")
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, ipv6Only)
+
+        assertEquals(dualRestored.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        assertEquals(rebuilt, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `legacy record with three IPv4 addresses keeps every address across handovers`() = runTest {
+        val legacy = restored.copy(upstreamAddresses = listOf("192.0.2.10", "192.0.2.11", "192.0.2.12"))
+        val repository = restoredRepository(legacy)
+
+        // No IPv6 is known, so the IPv6-only network falls back to the complete IPv4 list.
+        val first = handover(NetworkIpStack.IPv6_ONLY, legacy)
+        assertEquals(legacy.upstreamAddresses, first.upstreamAddresses)
+        val second = handover(NetworkIpStack.DUAL_STACK, first)
+
+        assertEquals(legacy.copy(connectionRequestId = ""), second.copy(connectionRequestId = ""))
+        assertEquals(second, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `legacy dual-family record restores its complete list after an IPv6-only handover`() = runTest {
+        val legacy = restored.copy(upstreamAddresses = listOf("2001:db8::10", "2001:db8::11", "2001:db8::12",
+            "192.0.2.10", "192.0.2.11", "192.0.2.12"))
+        restoredRepository(legacy)
+
+        val ipv6Only = handover(NetworkIpStack.IPv6_ONLY, legacy)
+        assertEquals(listOf("2001:db8::10", "2001:db8::11", "2001:db8::12"), ipv6Only.upstreamAddresses)
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, ipv6Only)
+
+        assertEquals(legacy.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+    }
+
+    private val cloudflare = DnsProviderData.providers.first { it.id == "cloudflare_public" }
+
+    @Test fun `legacy built-in record with an extra address keeps every address and its policy`() = runTest {
+        // Schema-1 legacy: built-in ID plus explicit EXTRA_DNS_ADDRESSES with an extra IPv4.
+        coEvery { settings.getStoredResolver(cloudflare.id) } returns cloudflare
+        val legacy = DnsConnectionConfig(cloudflare.id, cloudflare.name, DnsProtocol.DOT,
+            listOf("1.1.1.1", "1.0.0.1", "192.0.2.99"), dotHostname = "cloudflare-dns.com",
+            connectionRequestId = "legacy-cloudflare", enableExperimentalPacketLoop = true)
+        val repository = restoredRepository(legacy)
+
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, legacy)
+
+        assertEquals(listOf("1.1.1.1", "1.0.0.1", "192.0.2.99"), rebuilt.upstreamAddresses)
+        assertEquals(legacy.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        assertEquals(legacy.upstreamAddresses, requireNotNull(recovery).upstreamAddresses)
+        assertEquals(rebuilt, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `canonical filtered built-in record still recovers the provider's IPv6 pair`() = runTest {
+        val canonical = DnsConnectionConfig(cloudflare.id, cloudflare.name, DnsProtocol.STANDARD,
+            listOf("1.1.1.1", "1.0.0.1"), connectionRequestId = "canonical-cloudflare")
+        val repository = restoredRepository(canonical)
+
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, canonical)
+
+        assertEquals(listOf("2606:4700:4700::1111", "2606:4700:4700::1001", "1.1.1.1", "1.0.0.1"),
+            rebuilt.upstreamAddresses)
+        assertSame(cloudflare, (repository.connectionState.value as ConnectionState.Connected).server)
+    }
+
+    @Test fun `new user connection supersedes the restored address list`() = runTest {
+        coEvery { settings.getSelectedDnsProtocol() } returns DnsProtocol.STANDARD
+        coEvery { settings.isExperimentalPacketLoopEnabled() } returns false
+        val legacy = restored.copy(upstreamAddresses = listOf("192.0.2.10", "192.0.2.11", "192.0.2.12"))
+        val repository = restoredRepository(legacy)
+        repository.connect(profile)
+        runCurrent()
+        val chosen = requireNotNull(active)
+        assertEquals(listOf("2001:db8::10", "2001:db8::11", "192.0.2.10", "192.0.2.11"), chosen.upstreamAddresses)
+
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, chosen)
+        assertEquals(chosen.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        assertSame(profile, (repository.connectionState.value as ConnectionState.Connected).server)
     }
 
     @Test fun `registration baseline is ignored and a handover restores every saved address`() = runTest {
