@@ -177,9 +177,7 @@ class DashboardViewModel @Inject constructor(
                     vpnRepository.disconnect()
                 }
                 is ConnectionState.Disconnected, is ConnectionState.Error -> {
-                    _selectedServer.value?.let { server ->
-                        vpnRepository.connect(server)
-                    }
+                    vpnRepository.connectSelected(fallback = _selectedServer.value)
                 }
                 is ConnectionState.Disconnecting -> {
                     // Do nothing while disconnecting
@@ -189,21 +187,11 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun onDnsServerSelected(server: DnsServer) {
-        vpnRepository.invalidateSpeedTestRestoration()
         _selectedServer.value = server
         val resolvedProtocol = resolveProtocolForServer(server)
         _selectedProtocol.value = resolvedProtocol
         _showDnsSelector.value = false
-
-        viewModelScope.launch {
-            preferencesDataStore.setSelectedDnsId(server.id)
-            preferencesDataStore.setSelectedDnsProtocol(resolvedProtocol)
-
-            // If already connected, reconnect with new server
-            if (connectionState.value is ConnectionState.Connected) {
-                vpnRepository.connect(server)
-            }
-        }
+        vpnRepository.selectResolver(server, resolvedProtocol)
     }
 
     fun onSpeedTestResultSelected(result: SpeedTestResult) {
@@ -213,17 +201,9 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun onSelectAndConnectDns(server: DnsServer, protocol: DnsProtocol = resolveProtocolForServer(server)) {
-        vpnRepository.invalidateSpeedTestRestoration()
         _selectedServer.value = server
-        val resolvedProtocol = protocol
-        _selectedProtocol.value = resolvedProtocol
-
-        viewModelScope.launch {
-            preferencesDataStore.setSelectedDnsId(server.id)
-            preferencesDataStore.setSelectedDnsProtocol(resolvedProtocol)
-
-            vpnRepository.connect(server)
-        }
+        _selectedProtocol.value = protocol
+        vpnRepository.selectResolver(server, protocol, startIfDisconnected = true)
     }
 
     fun onShowDnsSelector() {
@@ -245,15 +225,8 @@ class DashboardViewModel @Inject constructor(
             return
         }
 
-        vpnRepository.invalidateSpeedTestRestoration()
         _selectedProtocol.value = resolvedProtocol
-        viewModelScope.launch {
-            preferencesDataStore.setSelectedDnsProtocol(resolvedProtocol)
-
-            if (connectionState.value is ConnectionState.Connected) {
-                vpnRepository.connect(server)
-            }
-        }
+        vpnRepository.selectResolver(server, resolvedProtocol)
     }
 
     fun onShowSpeedTest() {
@@ -355,56 +328,32 @@ class DashboardViewModel @Inject constructor(
         customBootstrapIp: String?,
         allowUntrustedCertificates: Boolean
     ) {
-        vpnRepository.invalidateSpeedTestRestoration()
+        val serverToEdit = _serverToEdit.value
         viewModelScope.launch {
-            val serverToEdit = _serverToEdit.value
-            val result = if (serverToEdit != null) {
-                // Update existing custom DNS
-                updateCustomDnsUseCase(
-                    serverToEdit.id,
-                    name,
-                    primary,
-                    secondary,
-                    dohUrl,
-                    protocol,
-                    customBootstrapIp,
-                    allowUntrustedCertificates
-                )
-            } else {
-                // Save new custom DNS
-                saveCustomDnsUseCase(
-                    name,
-                    primary,
-                    secondary,
-                    dohUrl,
-                    protocol,
-                    customBootstrapIp,
-                    allowUntrustedCertificates
-                )
-            }
-
-            if (result.isSuccess) {
-                Log.d(TAG, "Custom DNS ${if (serverToEdit != null) "updated" else "saved"}: ${result.getOrNull()?.name}")
-                loadDnsServers(restoreSelection = false)
-                _showCustomDnsDialog.value = false
-                _serverToEdit.value = null
-                _errorMessage.value = null
-
-                // Get the saved/updated server
-                result.getOrNull()?.let { savedServer ->
-                    // Update selection to the saved server
-                    _selectedServer.value = savedServer
-                    val resolvedProtocol = savedServer.resolveSelectedProtocol(protocol)
-                    _selectedProtocol.value = resolvedProtocol
-                    preferencesDataStore.setSelectedDnsId(savedServer.id)
-                    preferencesDataStore.setSelectedDnsProtocol(resolvedProtocol)
-
-                    // Connect through the same service health checks as every other entry point.
-                    vpnRepository.connect(savedServer)
+            vpnRepository.saveAndConnectResolver(protocol, save = {
+                val result = if (serverToEdit != null) {
+                    updateCustomDnsUseCase(
+                        serverToEdit.id, name, primary, secondary, dohUrl, protocol,
+                        customBootstrapIp, allowUntrustedCertificates
+                    )
+                } else {
+                    saveCustomDnsUseCase(
+                        name, primary, secondary, dohUrl, protocol, customBootstrapIp,
+                        allowUntrustedCertificates
+                    )
                 }
-            } else {
-                Log.e(TAG, "Failed to ${if (serverToEdit != null) "update" else "save"} custom DNS", result.exceptionOrNull())
-                _errorMessage.value = result.exceptionOrNull()?.message ?: "Invalid DNS address"
+                result.onSuccess {
+                    loadDnsServers(restoreSelection = false)
+                    _showCustomDnsDialog.value = false
+                    _serverToEdit.value = null
+                    _errorMessage.value = null
+                }.onFailure { error ->
+                    Log.e(TAG, "Could not save custom DNS", error)
+                    _errorMessage.value = error.message ?: "Invalid DNS address"
+                }.getOrNull()
+            }) { savedServer, resolvedProtocol ->
+                _selectedServer.value = savedServer
+                _selectedProtocol.value = resolvedProtocol
             }
         }
     }

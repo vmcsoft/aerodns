@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.provider.Settings
@@ -98,6 +99,16 @@ class DnsVpnService : VpnService() {
         const val EXTRA_DNS_CONFIG = "extra_dns_config"
         const val EXTRA_DNS_SERVER = "extra_dns_server"
         const val EXTRA_DNS_ADDRESSES = "extra_dns_addresses"
+
+        private const val EXTRA_CONNECTION_START_TOKEN = "extra_connection_start_token"
+
+        // Both the repository and service handle these commands on the app main thread.
+        internal fun connectionIntent(context: Context, config: DnsConnectionConfig): Intent =
+            Intent(context, DnsVpnService::class.java).apply {
+                action = ACTION_CONNECT
+                putExtra(EXTRA_DNS_CONFIG, config)
+                putExtra(EXTRA_CONNECTION_START_TOKEN, VpnRecoveryStore(context).startGeneration())
+            }
     }
 
     override fun onCreate() {
@@ -115,10 +126,20 @@ class DnsVpnService : VpnService() {
             refreshControlPolicy()
             when (intent?.action) {
                 ACTION_CONNECT -> {
-                    val config = intent.serializableExtra<DnsConnectionConfig>(EXTRA_DNS_CONFIG)
-                        ?: resolveLegacyDnsConfig(intent)
-                    if (config == null) abortConnectStartup(null, "No DNS config provided")
-                    else startVpn(config)
+                    val token = intent.getStringExtra(EXTRA_CONNECTION_START_TOKEN)
+                    if (token != null && token != recoveryStore.startGeneration()) {
+                        // An external Stop overtook this start in Android's command queue.
+                        // Finish this idle foreground start without touching newer recovery or VPN state.
+                        if (!isRunning && stopSelfResult(startId)) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            isForegroundStarted = false
+                        }
+                    } else {
+                        val config = intent.serializableExtra<DnsConnectionConfig>(EXTRA_DNS_CONFIG)
+                            ?: resolveLegacyDnsConfig(intent)
+                        if (config == null) abortConnectStartup(null, "No DNS config provided")
+                        else startVpn(config)
+                    }
                 }
                 ACTION_DISCONNECT -> {
                     val requestId = intent.getStringExtra(EXTRA_DISCONNECT_REQUEST_ID)
@@ -128,7 +149,12 @@ class DnsVpnService : VpnService() {
                             DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Established(config, currentHealth, controlPolicy))
                         }
                     } else if (requestId == null || currentDnsConfig?.connectionRequestId == requestId || !isRunning) {
-                        stopVpn(clearRecovery = !intent.getBooleanExtra(EXTRA_PRESERVE_RECOVERY, false))
+                        // Repository stops carry a recovery policy or a cleanup request ID.
+                        // An unqualified stop comes from the notification action.
+                        stopVpn(
+                            clearRecovery = !intent.getBooleanExtra(EXTRA_PRESERVE_RECOVERY, false),
+                            externalStop = requestId == null && !intent.hasExtra(EXTRA_PRESERVE_RECOVERY)
+                        )
                     } else currentDnsConfig?.let(::updateForegroundNotification)
                 }
                 null, SERVICE_INTERFACE -> {
@@ -289,12 +315,15 @@ class DnsVpnService : VpnService() {
     private fun stopVpn(
         clearRecovery: Boolean = true,
         stopService: Boolean = true,
-        emitEvent: Boolean = true
+        emitEvent: Boolean = true,
+        externalStop: Boolean = false
     ) {
         val stoppedConfig = currentDnsConfig
+        var persistenceError: String? = null
         try {
-            if (clearRecovery && !recoveryStore.clear()) {
+            if (clearRecovery && !recoveryStore.clear(invalidateQueuedStarts = externalStop)) {
                 Log.e(TAG, "Could not persist cleared VPN recovery state")
+                persistenceError = "VPN stopped. Could not clear its saved state."
             }
         } finally {
             try {
@@ -315,7 +344,9 @@ class DnsVpnService : VpnService() {
                 // A newer start may already be queued in ActivityManager, before
                 // onStartCommand receives it. Never destroy that pending connection.
                 if (stopService) stopSelfResult(lastStartId)
-                if (emitEvent) DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Stopped(stoppedConfig))
+                if (emitEvent) {
+                    DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Stopped(stoppedConfig, externalStop, persistenceError))
+                }
             }
         }
     }
@@ -499,8 +530,8 @@ class DnsVpnService : VpnService() {
 
     override fun onRevoke() {
         // Android may invoke onRevoke off the main thread; serialize with start commands.
-        if (Looper.myLooper() == Looper.getMainLooper()) stopVpn()
-        else Handler(Looper.getMainLooper()).post { stopVpn() }
+        if (Looper.myLooper() == Looper.getMainLooper()) stopVpn(externalStop = true)
+        else Handler(Looper.getMainLooper()).post { stopVpn(externalStop = true) }
     }
 
     private inline fun <reified T : Serializable> Intent.serializableExtra(key: String): T? {

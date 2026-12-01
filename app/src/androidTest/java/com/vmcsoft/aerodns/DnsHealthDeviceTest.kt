@@ -23,6 +23,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.vmcsoft.aerodns.data.vpn.DnsVpnService
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvent
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvents
+import com.vmcsoft.aerodns.data.vpn.VpnRecoveryStore
 import com.vmcsoft.aerodns.domain.model.DnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.DnsServer
 import com.vmcsoft.aerodns.domain.model.DnsHealth
@@ -277,7 +278,7 @@ class DnsHealthDeviceTest {
         withTimeout(5000) {
             while (hasVpn() || notifications.activeNotifications.any { it.id == 1001 }) delay(50)
         }
-        assertTrue(context.getSharedPreferences("vpn_recovery", Context.MODE_PRIVATE).all.isEmpty())
+        assertNull(VpnRecoveryStore(context).load())
         @Suppress("DEPRECATION")
         fun recoveryRunning() = context.getSystemService(android.app.ActivityManager::class.java)
             .getRunningServices(Int.MAX_VALUE).any {

@@ -5,10 +5,20 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.vmcsoft.aerodns.domain.model.DnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.DnsProtocol
+import java.util.UUID
 
-/** Only the intended active connection, separate from the next profile selected in the UI. */
+/** Active connection recovery and the Stop generation, separate from the next selected profile. */
 internal class VpnRecoveryStore(private val preferences: SharedPreferences) {
     constructor(context: Context) : this(context.getSharedPreferences("vpn_recovery", Context.MODE_PRIVATE))
+
+    companion object {
+        const val STOP_GENERATION_KEY = "stopGeneration"
+        private const val INITIAL_GENERATION = "initial"
+    }
+
+    fun startGeneration(): String = savedGeneration() ?: INITIAL_GENERATION
+
+    private fun savedGeneration(): String? = preferences.getString(STOP_GENERATION_KEY, null)
 
     fun load(): DnsConnectionConfig? = try {
         if (preferences.getInt("schema", 0) != 1) null else DnsConnectionConfig(
@@ -34,7 +44,7 @@ internal class VpnRecoveryStore(private val preferences: SharedPreferences) {
     @SuppressLint("UseKtx") // KTX edit discards the commit result needed to detect persistence failure.
     fun save(config: DnsConnectionConfig): Boolean {
         validateRecoveryConfig(config)
-        return preferences.edit().clear()
+        return replaceRecord(savedGeneration())
             .putInt("schema", 1)
             .putString("serverId", config.serverId)
             .putString("displayName", config.displayName)
@@ -50,7 +60,18 @@ internal class VpnRecoveryStore(private val preferences: SharedPreferences) {
     }
 
     @SuppressLint("UseKtx") // Keep the persistence result visible to the service.
-    fun clear(): Boolean = preferences.edit().clear().commit()
+    fun clear(invalidateQueuedStarts: Boolean = false): Boolean {
+        // A Stop must retire its active recovery record and older queued starts in the same commit.
+        val generation = if (invalidateQueuedStarts) UUID.randomUUID().toString() else savedGeneration()
+        if (replaceRecord(generation).commit()) return true
+        // The first write can empty the in-memory map even if the disk write fails.
+        // Store the equivalent initial generation if needed so an empty retry still writes to disk.
+        return replaceRecord(generation ?: INITIAL_GENERATION).commit()
+    }
+
+    private fun replaceRecord(generation: String?): SharedPreferences.Editor = preferences.edit().clear().apply {
+        if (generation != null) putString(STOP_GENERATION_KEY, generation)
+    }
 }
 
 internal fun validateRecoveryConfig(config: DnsConnectionConfig) {

@@ -5,6 +5,7 @@ import com.vmcsoft.aerodns.domain.model.DnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.DnsProtocol
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -52,6 +53,72 @@ class VpnRecoveryStoreTest {
         store.save(config)
         assertTrue(store.clear())
         assertNull(VpnRecoveryStore(preferences).load())
+    }
+
+    @Test fun `external stop rotates the generation without leaving connection recovery`() {
+        store.save(config)
+        val beforeStop = store.startGeneration()
+        assertTrue(store.clear(invalidateQueuedStarts = true))
+
+        val recreated = VpnRecoveryStore(preferences)
+        val afterStop = recreated.startGeneration()
+        assertNotEquals(beforeStop, afterStop)
+        assertNull(recreated.load())
+        assertTrue(recreated.save(config))
+        assertEquals(afterStop, recreated.startGeneration())
+        assertTrue(recreated.clear())
+        assertNull(recreated.load())
+        assertEquals(afterStop, VpnRecoveryStore(preferences).startGeneration())
+    }
+
+    @Test fun `failed stop write retries the same generation and clears durable recovery`() {
+        assertTrue(store.save(config))
+        val beforeStop = store.startGeneration()
+        var durable = values.toMap()
+        val attemptedGenerations = mutableListOf<String?>()
+        every { editor.commit() } answers {
+            attemptedGenerations += values[VpnRecoveryStore.STOP_GENERATION_KEY] as String?
+            // The editor already mutated the in-memory map. Only a successful
+            // commit changes the copy a recreated process can read.
+            if (attemptedGenerations.size == 1) false else {
+                durable = values.toMap()
+                true
+            }
+        }
+
+        assertTrue(store.clear(invalidateQueuedStarts = true))
+        val afterStop = store.startGeneration()
+        assertEquals(listOf(afterStop, afterStop), attemptedGenerations)
+
+        values.clear()
+        values.putAll(durable)
+        val recreated = VpnRecoveryStore(preferences)
+        assertNotEquals(beforeStop, recreated.startGeneration())
+        assertEquals(afterStop, recreated.startGeneration())
+        assertNull(recreated.load())
+    }
+
+    @Test fun `stop reports failure when neither write is durable`() {
+        commitSucceeds = false
+
+        assertFalse(store.clear(invalidateQueuedStarts = true))
+        verify(exactly = 2) { editor.commit() }
+    }
+
+    @Test fun `dashboard stop retries a failed clear without changing the initial generation`() {
+        assertTrue(store.save(config))
+        val initial = store.startGeneration()
+        assertNull(values[VpnRecoveryStore.STOP_GENERATION_KEY])
+        val writes = mutableListOf<Map<String, Any?>>()
+        every { editor.commit() } answers {
+            writes += values.toMap()
+            writes.size == 2
+        }
+
+        assertTrue(store.clear())
+        assertEquals(listOf(emptyMap(), mapOf(VpnRecoveryStore.STOP_GENERATION_KEY to initial)), writes)
+        assertEquals(initial, store.startGeneration())
+        assertNull(store.load())
     }
 
     @Test fun `missing or unsupported schema fails closed`() {

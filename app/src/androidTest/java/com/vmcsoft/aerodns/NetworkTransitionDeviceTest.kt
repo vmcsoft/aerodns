@@ -7,11 +7,16 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.vmcsoft.aerodns.data.dns.DohEndpointResolver
+import com.vmcsoft.aerodns.data.local.PreferencesDataStore
+import com.vmcsoft.aerodns.data.repository.DnsRepositoryImpl
+import com.vmcsoft.aerodns.data.repository.SettingsRepositoryImpl
+import com.vmcsoft.aerodns.data.repository.VpnRepositoryImpl
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vmcsoft.aerodns.data.vpn.*
 import com.vmcsoft.aerodns.domain.model.*
+import com.vmcsoft.aerodns.domain.repository.NetworkCapabilitiesRepository
 import com.vmcsoft.aerodns.validation.ValidationRepositories
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.*
@@ -111,6 +116,82 @@ class NetworkTransitionDeviceTest {
 
     @Test fun standardWifiLossAndRecoveryPreserveResolverAndExplicitStop() = runBlocking {
         lossAndRecovery(standard())
+    }
+
+    @Test fun latestResolverWinsDuringInitialConnection(): Unit = runBlocking {
+        val networkRead = CompletableDeferred<Unit>()
+        val resumeNetworkRead = CompletableDeferred<Unit>()
+        val capabilities = object : NetworkCapabilitiesRepository {
+            override suspend fun getActiveNetworkIpStack(): NetworkIpStack {
+                networkRead.complete(Unit)
+                resumeNetworkRead.await()
+                return NetworkIpStack.IPv4_ONLY
+            }
+        }
+        val preferences = PreferencesDataStore(context)
+        val settings = SettingsRepositoryImpl(preferences, DnsRepositoryImpl(preferences))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val controlledRepository = VpnRepositoryImpl(context, NetworkMonitor(context), capabilities, settings, scope)
+        val replacement = resolver("43")
+        val connecting = launch { controlledRepository.connect(resolver("42")) }
+        try {
+            withTimeout(8000) { networkRead.await() }
+            assertEquals(ConnectionState.Connecting, controlledRepository.connectionState.value)
+            withContext(Dispatchers.Main.immediate) {
+                controlledRepository.selectResolver(replacement, DnsProtocol.DOH)
+            }
+            resumeNetworkRead.complete(Unit)
+            connecting.join()
+            withTimeout(12000) {
+                controlledRepository.connectionState.first {
+                    it is ConnectionState.Connected && it.activeConfig?.serverId == replacement.id &&
+                        it.activeConfig?.protocol == DnsProtocol.DOH && it.dnsHealth is DnsHealth.Healthy
+                }
+            }
+            assertEquals(replacement.id, preferences.getSelectedDnsId())
+            assertLookup(43)
+        } finally {
+            connecting.cancelAndJoin()
+            scope.cancel()
+        }
+    }
+
+    @Test fun latestResolverWinsDuringAutomaticReconnect(): Unit = runBlocking {
+        val original = doh("42")
+        val replacement = resolver("43")
+        connect(original)
+        healthy(original.serverId)
+        assertLookup(42)
+
+        val selection = launch(Dispatchers.Main.immediate) {
+            withTimeout(45000) { repository.connectionState.first { it is ConnectionState.Disconnected } }
+            repository.selectResolver(replacement, DnsProtocol.DOH)
+        }
+        try {
+            shell("svc wifi disable")
+            await(15000) { physical().isEmpty() }
+            shell("svc wifi enable")
+            val connected = healthy(replacement.id, 45000)
+            assertEquals(DnsProtocol.DOH, connected.activeConfig?.protocol)
+            assertEquals(replacement.dohUrl, connected.activeConfig?.dohUrl)
+            assertEquals(replacement.id, PreferencesDataStore(context).getSelectedDnsId())
+            assertLookup(43)
+        } finally {
+            selection.cancelAndJoin()
+        }
+    }
+
+    private fun resolver(path: String): DnsServer {
+        val config = doh(path)
+        return DnsServer(
+            id = config.serverId,
+            name = config.displayName,
+            primary = "",
+            dohUrl = config.dohUrl,
+            allowUntrustedCertificates = config.allowUntrustedCertificates,
+            isCustom = true,
+            supportedProtocols = listOf(DnsProtocol.DOH)
+        )
     }
 
     private suspend fun lossAndRecovery(config: DnsConnectionConfig) = coroutineScope {

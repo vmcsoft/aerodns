@@ -11,6 +11,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vmcsoft.aerodns.data.vpn.DnsVpnService
 import com.vmcsoft.aerodns.data.vpn.VpnRecoveryService
+import com.vmcsoft.aerodns.data.vpn.VpnRecoveryStore
 import com.vmcsoft.aerodns.validation.ValidationComponentFactory
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvent
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvents
@@ -30,6 +31,7 @@ class VpnLifecycleDeviceTest {
     private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val connectivity get() = context.getSystemService(ConnectivityManager::class.java)
     private val recovery get() = context.getSharedPreferences("vpn_recovery", Context.MODE_PRIVATE)
+    private val connectionRecoveryFields get() = recovery.all - VpnRecoveryStore.STOP_GENERATION_KEY
 
     @Before
     fun prepare() {
@@ -88,14 +90,14 @@ class VpnLifecycleDeviceTest {
         awaitNoVpn()
         assertTrue(command(null) is DnsVpnServiceEvent.Stopped)
         assertFalse(hasVpn())
-        assertTrue(recovery.all.isEmpty())
+        assertTrue(connectionRecoveryFields.isEmpty())
     }
 
     @Test
     fun corruptRecoveryStopsWithoutFallback() {
         recovery.edit().putInt("schema", 1).putString("protocol", "FUTURE").commit()
         assertTrue(command(VpnService.SERVICE_INTERFACE) is DnsVpnServiceEvent.Stopped)
-        assertTrue(recovery.all.isEmpty())
+        assertTrue(connectionRecoveryFields.isEmpty())
         assertFalse(hasVpn())
     }
 
@@ -116,7 +118,7 @@ class VpnLifecycleDeviceTest {
         val failed = command(DnsVpnService.ACTION_CONNECT, standard().copy(upstreamAddresses = emptyList()))
         assertTrue(failed is DnsVpnServiceEvent.Failed)
         awaitNoVpn()
-        assertTrue(recovery.all.isEmpty())
+        assertTrue(connectionRecoveryFields.isEmpty())
         assertTrue(command(null) is DnsVpnServiceEvent.Stopped)
     }
 
@@ -163,6 +165,32 @@ class VpnLifecycleDeviceTest {
     }
 
     @Test
+    fun notificationStopRejectsAReplacementQueuedBeforeDelivery() {
+        val active = standard()
+        val replacement = standard().copy(serverId = "queued-replacement", upstreamAddresses = listOf("9.9.9.9"))
+        assertEstablished(command(DnsVpnService.ACTION_CONNECT, active))
+
+        val internalStop = command(DnsVpnService.ACTION_DISCONNECT, preserveRecovery = true)
+        assertEquals(DnsVpnServiceEvent.Stopped(active), internalStop)
+        val queued = DnsVpnService.connectionIntent(context, replacement)
+        val externalStop = command(DnsVpnService.ACTION_DISCONNECT)
+        assertEquals(DnsVpnServiceEvent.Stopped(null, externalStop = true), externalStop)
+        assertTrue(connectionRecoveryFields.isEmpty())
+
+        start(queued)
+        // The service handles this restoration probe after the delayed start. If that
+        // start established the replacement, the probe would see its durable configuration.
+        assertEquals(DnsVpnServiceEvent.Stopped(null), command(VpnService.SERVICE_INTERFACE))
+        awaitNoVpn()
+        assertTrue(connectionRecoveryFields.isEmpty())
+
+        val newer = standard().copy(serverId = "explicit-start-after-stop")
+        start(DnsVpnService.connectionIntent(context, newer))
+        assertEquals(newer, assertEstablished(command(VpnService.SERVICE_INTERFACE)))
+        awaitDns("8.8.8.8")
+    }
+
+    @Test
     fun delayedCompanionStartCannotRestoreAnExplicitDisconnect() {
         assertEstablished(command(DnsVpnService.ACTION_CONNECT, standard()))
         awaitRecoveryService(true)
@@ -173,7 +201,7 @@ class VpnLifecycleDeviceTest {
         Thread.sleep(500)
         awaitRecoveryService(false)
         assertFalse(hasVpn())
-        assertTrue(recovery.all.isEmpty())
+        assertTrue(connectionRecoveryFields.isEmpty())
     }
 
     @Test
@@ -228,7 +256,7 @@ class VpnLifecycleDeviceTest {
             requireNotNull(ValidationComponentFactory.vpn.get()).onRevoke()
         }
         awaitNoVpn()
-        assertTrue(recovery.all.isEmpty())
+        assertTrue(connectionRecoveryFields.isEmpty())
     }
 
     @Test
@@ -236,8 +264,8 @@ class VpnLifecycleDeviceTest {
         recovery.edit().putInt("schema", 1).putString("protocol", "FUTURE").commit()
         context.startService(Intent(context, VpnRecoveryService::class.java))
         val deadline = System.nanoTime() + 5_000_000_000L
-        while (recovery.all.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(50)
-        assertTrue(recovery.all.isEmpty())
+        while (connectionRecoveryFields.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(50)
+        assertTrue(connectionRecoveryFields.isEmpty())
         awaitRecoveryService(false)
         assertFalse(hasVpn())
     }
@@ -267,7 +295,7 @@ class VpnLifecycleDeviceTest {
             if (config != null) putExtra(DnsVpnService.EXTRA_DNS_CONFIG, config)
             if (preserveRecovery) putExtra(DnsVpnService.EXTRA_PRESERVE_RECOVERY, true)
         }
-        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+        start(intent)
         // Identity, not equality: a later Stopped(null) is still a new terminal event.
         withTimeout(3000) { DnsVpnServiceEvents.events.first {
             it !== previous && when {
@@ -280,6 +308,10 @@ class VpnLifecycleDeviceTest {
                 else -> true
             }
         } }
+    }
+
+    private fun start(intent: Intent) {
+        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
     }
 
     private fun assertEstablished(event: DnsVpnServiceEvent): DnsConnectionConfig {

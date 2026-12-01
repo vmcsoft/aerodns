@@ -27,6 +27,7 @@ import com.vmcsoft.aerodns.data.repository.DnsRepositoryImpl
 import com.vmcsoft.aerodns.data.vpn.DnsVpnService
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvent
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvents
+import com.vmcsoft.aerodns.data.vpn.VpnRecoveryStore
 import com.vmcsoft.aerodns.domain.model.ConnectionState
 import com.vmcsoft.aerodns.domain.model.DnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.DnsHealth
@@ -202,7 +203,7 @@ class VpnStateUiDeviceTest {
         assertTrue(failure.message, failure.message.startsWith("DNS forwarding"))
         waitState { it is ConnectionState.Error }
         await { !hasVpn() && notifications.activeNotifications.none { it.id == 1001 } }
-        assertTrue(context.getSharedPreferences("vpn_recovery", Context.MODE_PRIVATE).all.isEmpty())
+        assertNull(VpnRecoveryStore(context).load())
         compose.waitUntil(5000) { compose.onAllNodesWithText("DNS forwarding", substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodesWithText("Connected", substring = false).assertCountEquals(0)
         screenshot("failed-dashboard")

@@ -91,7 +91,7 @@ class DashboardSpeedTestTest {
 
     @Test fun `fast selection invalidates cleanup before preference persistence suspends`() = runTest {
         val saved = CompletableDeferred<Unit>()
-        coEvery { preferences.setSelectedDnsId(fastest.id) } coAnswers { saved.await() }
+        coEvery { preferences.setSelectedResolver(fastest.id, DnsProtocol.STANDARD) } coAnswers { saved.await() }
         coEvery { speed(any(), any()) } coAnswers { awaitCancellation() }
         runCurrent(); vm.onShowSpeedTest(); runCurrent()
         vm.onSelectAndConnectDns(fastest); vm.onDismissSpeedTest(); runCurrent()
@@ -182,10 +182,7 @@ class DashboardSpeedTestTest {
         vm.onSpeedTestResultSelected(result.copy(server = dual, testedProtocol = DnsProtocol.DOH))
         advanceUntilIdle()
         assertEquals(DnsProtocol.DOH, vm.selectedProtocol.value)
-        coVerifyOrder {
-            preferences.setSelectedDnsId(dual.id)
-            preferences.setSelectedDnsProtocol(DnsProtocol.DOH)
-        }
+        coVerify { preferences.setSelectedResolver(dual.id, DnsProtocol.DOH) }
         assertEquals(dual, (repository.connectionState.value as ConnectionState.Connected).server)
     }
 
@@ -206,9 +203,30 @@ class DashboardSpeedTestTest {
         private var token: SpeedTestPause? = null
         override fun invalidateSpeedTestRestoration() { revision++ }
         override fun isVpnPrepared() = true
+        override fun selectResolver(server: DnsServer, protocol: DnsProtocol, startIfDisconnected: Boolean) {
+            invalidateSpeedTestRestoration()
+            vm.viewModelScope.launch {
+                preferences.setSelectedResolver(server.id, protocol)
+                if (startIfDisconnected || connectionState.value is ConnectionState.Connected) connect(server)
+            }
+        }
+        override suspend fun saveAndConnectResolver(
+            protocol: DnsProtocol,
+            save: suspend () -> DnsServer?,
+            onSelectionSaved: (DnsServer, DnsProtocol) -> Unit
+        ) {
+            val server = save() ?: return
+            onSelectionSaved(server, protocol)
+            connect(server)
+        }
         override suspend fun connect(server: DnsServer) {
             invalidateSpeedTestRestoration(); calls += "connect:${server.id}"
             connectionState.value = ConnectionState.Connected(server, 1)
+        }
+        override suspend fun connectSelected(fallback: DnsServer?): Boolean {
+            val server = fallback ?: return false
+            connect(server)
+            return true
         }
         override suspend fun disconnect() {
             invalidateSpeedTestRestoration(); calls += "disconnect"

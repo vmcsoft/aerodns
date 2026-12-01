@@ -3,6 +3,7 @@ package com.vmcsoft.aerodns.data.repository
 import android.util.Log
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import com.vmcsoft.aerodns.data.vpn.*
 import com.vmcsoft.aerodns.domain.model.*
 import com.vmcsoft.aerodns.domain.repository.*
@@ -35,6 +36,9 @@ class VpnSpeedTestPauseTest {
     private val commands = mutableListOf<String?>()
 
     @Before fun setup() {
+        every { context.getSharedPreferences("vpn_recovery", Context.MODE_PRIVATE) } returns mockk<SharedPreferences> {
+            every { getString(VpnRecoveryStore.STOP_GENERATION_KEY, null) } returns null
+        }
         mockkStatic(Log::class)
         every { Log.d(any(), any()) } returns 0
         every { Log.e(any(), any(), any()) } returns 0
@@ -44,6 +48,7 @@ class VpnSpeedTestPauseTest {
         mockkConstructor(Intent::class)
         every { anyConstructed<Intent>().setAction(any()) } answers { action = firstArg(); self as Intent }
         every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } answers { self as Intent }
+        every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } answers { self as Intent }
         every { anyConstructed<Intent>().putExtra(any<String>(), any<Serializable>()) } answers {
             if (firstArg<String>() == DnsVpnService.EXTRA_DNS_CONFIG) pending = secondArg()
             self as Intent

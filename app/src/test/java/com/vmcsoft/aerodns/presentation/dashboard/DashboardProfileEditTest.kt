@@ -12,12 +12,10 @@ import com.vmcsoft.aerodns.domain.usecase.GetDnsListUseCase
 import com.vmcsoft.aerodns.domain.usecase.UpdateCustomDnsUseCase
 import io.mockk.coEvery
 import io.mockk.coVerify
-import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -28,7 +26,6 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -55,27 +52,13 @@ class DashboardProfileEditTest {
         val vpn = mockk<VpnRepository>(relaxed = true)
         every { vpn.connectionState } returns MutableStateFlow(ConnectionState.Disconnected)
         val preferences = mockk<PreferencesDataStore>(relaxed = true)
-        var savedId = previous.id
-        var savedProtocol = DnsProtocol.STANDARD
-        var protocolAtConnect: DnsProtocol? = null
-        val protocolWritten = CompletableDeferred<Unit>()
-        var firstProtocolRead = true
-        coEvery { preferences.getSelectedDnsId() } coAnswers { savedId }
-        coEvery { preferences.getSelectedDnsProtocol() } coAnswers {
-            if (firstProtocolRead) firstProtocolRead = false else protocolWritten.await()
-            savedProtocol
+        coEvery { preferences.getSelectedDnsId() } returns previous.id
+        coEvery { preferences.getSelectedDnsProtocol() } returns DnsProtocol.STANDARD
+        coEvery { vpn.saveAndConnectResolver(protocol, any(), any()) } coAnswers {
+            val saved = requireNotNull(secondArg<suspend () -> DnsServer?>().invoke())
+            assertEquals(expected, saved)
+            thirdArg<(DnsServer, DnsProtocol) -> Unit>().invoke(saved, protocol)
         }
-        coEvery { preferences.setSelectedDnsId(profile.id) } coAnswers {
-            // Let any reloader capture the previously selected Standard-only resolver.
-            yield()
-            savedId = profile.id
-        }
-        coEvery { preferences.setSelectedDnsProtocol(any()) } coAnswers {
-            savedProtocol = firstArg()
-            protocolWritten.complete(Unit)
-            yield()
-        }
-        coEvery { vpn.connect(expected) } coAnswers { protocolAtConnect = savedProtocol }
         val dns = mockk<DnsRepository>(relaxed = true)
         coEvery { dns.getCustomServers() } returns listOf(profile)
         val list = mockk<GetDnsListUseCase>()
@@ -100,15 +83,11 @@ class DashboardProfileEditTest {
                 protocol == DnsProtocol.DOH && profile.allowUntrustedCertificates
             )
             advanceUntilIdle()
-            coVerifyOrder {
-                dns.updateCustomServer(expected)
-                preferences.setSelectedDnsProtocol(protocol)
-                vpn.connect(expected)
-            }
+            coVerify(exactly = 1) { dns.updateCustomServer(expected) }
+            coVerify(exactly = 1) { vpn.saveAndConnectResolver(protocol, any(), any()) }
             coVerify(exactly = 1) { preferences.getSelectedDnsId() }
-            assertEquals(profile.id, savedId)
-            assertEquals(protocol, savedProtocol)
-            assertEquals(protocol, protocolAtConnect)
+            assertEquals(expected, viewModel.selectedServer.value)
+            assertEquals(protocol, viewModel.selectedProtocol.value)
         } finally {
             viewModel.viewModelScope.cancel()
             Dispatchers.resetMain()
