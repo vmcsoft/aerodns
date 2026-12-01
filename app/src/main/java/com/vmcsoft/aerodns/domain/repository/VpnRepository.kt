@@ -13,7 +13,11 @@ interface VpnRepository {
     suspend fun connect(server: DnsServer)
     suspend fun disconnect()
     fun selectResolver(server: DnsServer, protocol: DnsProtocol, startIfDisconnected: Boolean = false)
-    suspend fun saveAndConnectResolver(protocol: DnsProtocol, save: suspend () -> DnsServer?): DnsServer?
+    suspend fun saveAndConnectResolver(
+        protocol: DnsProtocol,
+        save: suspend () -> DnsServer?,
+        onSelectionSaved: (DnsServer, DnsProtocol) -> Unit
+    )
     fun invalidateSpeedTestRestoration()
     suspend fun pauseForSpeedTest(): SpeedTestPause?
     suspend fun restoreAfterSpeedTest(pause: SpeedTestPause)

@@ -19,6 +19,7 @@ import com.vmcsoft.aerodns.domain.model.NetworkIpStack
 import com.vmcsoft.aerodns.domain.repository.NetworkCapabilitiesRepository
 import com.vmcsoft.aerodns.domain.repository.SettingsRepository
 import com.vmcsoft.aerodns.domain.usecase.GetDnsListUseCase
+import com.vmcsoft.aerodns.domain.usecase.SaveCustomDnsUseCase
 import com.vmcsoft.aerodns.presentation.dashboard.DashboardViewModel
 import io.mockk.coEvery
 import io.mockk.every
@@ -71,6 +72,7 @@ class ResolverSelectionTransitionTest {
     private val capabilities = mockk<NetworkCapabilitiesRepository>()
     private val preferences = mockk<PreferencesDataStore>(relaxed = true)
     private val settings = mockk<SettingsRepository>()
+    private val saveCustomDns = mockk<SaveCustomDnsUseCase>()
     private var savedId = original.id
     private var savedProtocol = DnsProtocol.STANDARD
     private var active: DnsConnectionConfig? = null
@@ -91,6 +93,7 @@ class ResolverSelectionTransitionTest {
         mockkConstructor(Intent::class)
         every { anyConstructed<Intent>().setAction(any()) } answers { action = firstArg(); self as Intent }
         every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } answers { self as Intent }
+        every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } answers { self as Intent }
         every { anyConstructed<Intent>().putExtra(any<String>(), any<Serializable>()) } answers {
             if (firstArg<String>() == DnsVpnService.EXTRA_DNS_CONFIG) connectConfig = secondArg()
             self as Intent
@@ -274,11 +277,10 @@ class ResolverSelectionTransitionTest {
         val (repository, dashboard) = startDashboard()
         val finishSave = CompletableDeferred<Unit>()
         val saving = launch {
-            val selected = repository.saveAndConnectResolver(DnsProtocol.STANDARD) {
+            repository.saveAndConnectResolver(DnsProtocol.STANDARD, save = {
                 finishSave.await()
                 original
-            }
-            assertEquals(null, selected)
+            }) { _, _ -> error("A newer choice superseded this selection") }
         }
         runCurrent()
         dashboard.onDnsServerSelected(replacement)
@@ -289,6 +291,59 @@ class ResolverSelectionTransitionTest {
 
         assertReplacement(repository)
         assertEquals(listOf(replacement.id), startedResolvers)
+    }
+
+    @Test fun `Stop cancels custom activation but the next dashboard Start uses the saved resolver`() = runTest {
+        val (repository, dashboard) = startDashboard()
+        repository.connect(original)
+        val finishWrite = holdSelectionWrite(replacement, DnsProtocol.DOH)
+        saveAndConnectReplacement(dashboard)
+        runCurrent()
+        assertEquals(original.id, savedId)
+
+        events.emit(DnsVpnServiceEvent.Stopped(active, externalStop = true))
+        active = null
+        recoveryConfig = null
+        runCurrent()
+        finishWrite.complete(Unit)
+        runCurrent()
+
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
+        assertEquals(listOf(original.id), startedResolvers)
+        assertEquals(replacement.id, savedId)
+        assertEquals(replacement, dashboard.selectedServer.value)
+        assertEquals(DnsProtocol.DOH, dashboard.selectedProtocol.value)
+
+        dashboard.onConnectToggle()
+        runCurrent()
+        assertReplacement(repository)
+        assertEquals(listOf(original.id, replacement.id), startedResolvers)
+    }
+
+    @Test fun `a newer picker choice keeps the dashboard selection after an in-flight custom write`() = runTest {
+        val (repository, dashboard) = startDashboard()
+        repository.connect(original)
+        val finishWrite = holdSelectionWrite(replacement, DnsProtocol.DOH)
+        saveAndConnectReplacement(dashboard)
+        runCurrent()
+        val latest = original.copy(id = "latest")
+        dashboard.onDnsServerSelected(latest)
+        runCurrent()
+        finishWrite.complete(Unit)
+        runCurrent()
+
+        assertEquals(latest.id, savedId)
+        assertEquals(latest, dashboard.selectedServer.value)
+        assertEquals(DnsProtocol.STANDARD, dashboard.selectedProtocol.value)
+        assertEquals(latest.id, active?.serverId)
+        assertEquals(listOf(original.id, latest.id), startedResolvers)
+    }
+
+    private fun saveAndConnectReplacement(dashboard: DashboardViewModel) {
+        coEvery { saveCustomDns(any(), any(), any(), any(), any(), any(), any()) } returns Result.success(replacement)
+        dashboard.onSaveAndConnectCustomDns(
+            replacement.name, "", null, replacement.dohUrl, DnsProtocol.DOH, replacement.customBootstrapIp, false
+        )
     }
 
     private fun holdSelectionWrite(server: DnsServer, protocol: DnsProtocol): CompletableDeferred<Unit> {
@@ -306,7 +361,7 @@ class ResolverSelectionTransitionTest {
         val repository = VpnRepositoryImpl(context, monitor, capabilities, settings, backgroundScope)
         val list = mockk<GetDnsListUseCase>()
         coEvery { list() } returns listOf(original, replacement)
-        val dashboard = DashboardViewModel(repository, list, mockk(), mockk(), mockk(), mockk(), preferences)
+        val dashboard = DashboardViewModel(repository, list, mockk(), saveCustomDns, mockk(), mockk(), preferences)
         viewModel = dashboard
         runCurrent()
         return repository to dashboard

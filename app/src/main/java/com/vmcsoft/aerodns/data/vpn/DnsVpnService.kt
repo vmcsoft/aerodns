@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.provider.Settings
@@ -41,6 +42,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import java.io.Serializable
+import java.util.UUID
 
 class DnsVpnService : VpnService() {
 
@@ -98,6 +100,17 @@ class DnsVpnService : VpnService() {
         const val EXTRA_DNS_CONFIG = "extra_dns_config"
         const val EXTRA_DNS_SERVER = "extra_dns_server"
         const val EXTRA_DNS_ADDRESSES = "extra_dns_addresses"
+
+        private const val EXTRA_CONNECTION_START_TOKEN = "extra_connection_start_token"
+        private var connectionStartToken = UUID.randomUUID().toString()
+
+        // Both the repository and service handle these commands on the app main thread.
+        internal fun connectionIntent(context: Context, config: DnsConnectionConfig): Intent =
+            Intent(context, DnsVpnService::class.java).apply {
+                action = ACTION_CONNECT
+                putExtra(EXTRA_DNS_CONFIG, config)
+                putExtra(EXTRA_CONNECTION_START_TOKEN, connectionStartToken)
+            }
     }
 
     override fun onCreate() {
@@ -115,10 +128,20 @@ class DnsVpnService : VpnService() {
             refreshControlPolicy()
             when (intent?.action) {
                 ACTION_CONNECT -> {
-                    val config = intent.serializableExtra<DnsConnectionConfig>(EXTRA_DNS_CONFIG)
-                        ?: resolveLegacyDnsConfig(intent)
-                    if (config == null) abortConnectStartup(null, "No DNS config provided")
-                    else startVpn(config)
+                    val token = intent.getStringExtra(EXTRA_CONNECTION_START_TOKEN)
+                    if (token != null && token != connectionStartToken) {
+                        // An external Stop overtook this start in Android's command queue.
+                        // Finish this idle foreground start without touching newer recovery or VPN state.
+                        if (!isRunning && stopSelfResult(startId)) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            isForegroundStarted = false
+                        }
+                    } else {
+                        val config = intent.serializableExtra<DnsConnectionConfig>(EXTRA_DNS_CONFIG)
+                            ?: resolveLegacyDnsConfig(intent)
+                        if (config == null) abortConnectStartup(null, "No DNS config provided")
+                        else startVpn(config)
+                    }
                 }
                 ACTION_DISCONNECT -> {
                     val requestId = intent.getStringExtra(EXTRA_DISCONNECT_REQUEST_ID)
@@ -297,6 +320,7 @@ class DnsVpnService : VpnService() {
         emitEvent: Boolean = true,
         externalStop: Boolean = false
     ) {
+        if (externalStop) connectionStartToken = UUID.randomUUID().toString()
         val stoppedConfig = currentDnsConfig
         try {
             if (clearRecovery && !recoveryStore.clear()) {

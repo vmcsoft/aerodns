@@ -163,6 +163,32 @@ class VpnLifecycleDeviceTest {
     }
 
     @Test
+    fun notificationStopRejectsAReplacementQueuedBeforeDelivery() {
+        val active = standard()
+        val replacement = standard().copy(serverId = "queued-replacement", upstreamAddresses = listOf("9.9.9.9"))
+        assertEstablished(command(DnsVpnService.ACTION_CONNECT, active))
+
+        val internalStop = command(DnsVpnService.ACTION_DISCONNECT, preserveRecovery = true)
+        assertEquals(DnsVpnServiceEvent.Stopped(active), internalStop)
+        val queued = DnsVpnService.connectionIntent(context, replacement)
+        val externalStop = command(DnsVpnService.ACTION_DISCONNECT)
+        assertEquals(DnsVpnServiceEvent.Stopped(null, externalStop = true), externalStop)
+        assertTrue(recovery.all.isEmpty())
+
+        start(queued)
+        // The service handles this restoration probe after the delayed start. If that
+        // start established the replacement, the probe would see its durable configuration.
+        assertEquals(DnsVpnServiceEvent.Stopped(null), command(VpnService.SERVICE_INTERFACE))
+        awaitNoVpn()
+        assertTrue(recovery.all.isEmpty())
+
+        val newer = standard().copy(serverId = "explicit-start-after-stop")
+        start(DnsVpnService.connectionIntent(context, newer))
+        assertEquals(newer, assertEstablished(command(VpnService.SERVICE_INTERFACE)))
+        awaitDns("8.8.8.8")
+    }
+
+    @Test
     fun delayedCompanionStartCannotRestoreAnExplicitDisconnect() {
         assertEstablished(command(DnsVpnService.ACTION_CONNECT, standard()))
         awaitRecoveryService(true)
@@ -267,7 +293,7 @@ class VpnLifecycleDeviceTest {
             if (config != null) putExtra(DnsVpnService.EXTRA_DNS_CONFIG, config)
             if (preserveRecovery) putExtra(DnsVpnService.EXTRA_PRESERVE_RECOVERY, true)
         }
-        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+        start(intent)
         // Identity, not equality: a later Stopped(null) is still a new terminal event.
         withTimeout(3000) { DnsVpnServiceEvents.events.first {
             it !== previous && when {
@@ -280,6 +306,10 @@ class VpnLifecycleDeviceTest {
                 else -> true
             }
         } }
+    }
+
+    private fun start(intent: Intent) {
+        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
     }
 
     private fun assertEstablished(event: DnsVpnServiceEvent): DnsConnectionConfig {

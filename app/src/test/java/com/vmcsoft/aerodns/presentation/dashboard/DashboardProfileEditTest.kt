@@ -54,8 +54,10 @@ class DashboardProfileEditTest {
         val preferences = mockk<PreferencesDataStore>(relaxed = true)
         coEvery { preferences.getSelectedDnsId() } returns previous.id
         coEvery { preferences.getSelectedDnsProtocol() } returns DnsProtocol.STANDARD
-        coEvery { vpn.saveAndConnectResolver(protocol, any()) } coAnswers {
-            secondArg<suspend () -> DnsServer?>().invoke().also { assertEquals(expected, it) }
+        coEvery { vpn.saveAndConnectResolver(protocol, any(), any()) } coAnswers {
+            val saved = requireNotNull(secondArg<suspend () -> DnsServer?>().invoke())
+            assertEquals(expected, saved)
+            thirdArg<(DnsServer, DnsProtocol) -> Unit>().invoke(saved, protocol)
         }
         val dns = mockk<DnsRepository>(relaxed = true)
         coEvery { dns.getCustomServers() } returns listOf(profile)
@@ -82,7 +84,7 @@ class DashboardProfileEditTest {
             )
             advanceUntilIdle()
             coVerify(exactly = 1) { dns.updateCustomServer(expected) }
-            coVerify(exactly = 1) { vpn.saveAndConnectResolver(protocol, any()) }
+            coVerify(exactly = 1) { vpn.saveAndConnectResolver(protocol, any(), any()) }
             coVerify(exactly = 1) { preferences.getSelectedDnsId() }
             assertEquals(expected, viewModel.selectedServer.value)
             assertEquals(protocol, viewModel.selectedProtocol.value)

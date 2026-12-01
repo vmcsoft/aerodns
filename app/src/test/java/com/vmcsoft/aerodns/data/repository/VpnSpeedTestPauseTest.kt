@@ -44,6 +44,7 @@ class VpnSpeedTestPauseTest {
         mockkConstructor(Intent::class)
         every { anyConstructed<Intent>().setAction(any()) } answers { action = firstArg(); self as Intent }
         every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } answers { self as Intent }
+        every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } answers { self as Intent }
         every { anyConstructed<Intent>().putExtra(any<String>(), any<Serializable>()) } answers {
             if (firstArg<String>() == DnsVpnService.EXTRA_DNS_CONFIG) pending = secondArg()
             self as Intent

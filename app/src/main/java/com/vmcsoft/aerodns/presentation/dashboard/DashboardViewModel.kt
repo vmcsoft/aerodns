@@ -332,7 +332,7 @@ class DashboardViewModel @Inject constructor(
     ) {
         val serverToEdit = _serverToEdit.value
         viewModelScope.launch {
-            val savedServer = vpnRepository.saveAndConnectResolver(protocol) {
+            vpnRepository.saveAndConnectResolver(protocol, save = {
                 val result = if (serverToEdit != null) {
                     updateCustomDnsUseCase(
                         serverToEdit.id, name, primary, secondary, dohUrl, protocol,
@@ -353,10 +353,9 @@ class DashboardViewModel @Inject constructor(
                     Log.e(TAG, "Could not save custom DNS", error)
                     _errorMessage.value = error.message ?: "Invalid DNS address"
                 }.getOrNull()
-            }
-            if (savedServer != null) {
+            }) { savedServer, resolvedProtocol ->
                 _selectedServer.value = savedServer
-                _selectedProtocol.value = savedServer.resolveSelectedProtocol(protocol)
+                _selectedProtocol.value = resolvedProtocol
             }
         }
     }

@@ -74,6 +74,7 @@ class VpnRepositoryImpl internal constructor(
     private data class ConnectionRequest(val operation: Long, val connect: Boolean)
     private var pendingConnectionRequest: ConnectionRequest? = null
     private var lastExternalStop: DnsVpnServiceEvent.Stopped? = null
+    private var selectionRevision = 0L
     private val restorationRevision = AtomicLong()
     private data class PausedConnection(
         val token: SpeedTestPause, val operation: Long, val revision: Long, val server: DnsServer,
@@ -242,6 +243,7 @@ class VpnRepositoryImpl internal constructor(
     override fun selectResolver(server: DnsServer, protocol: DnsProtocol, startIfDisconnected: Boolean) {
         invalidateSpeedTestRestoration()
         repositoryScope.launch {
+            selectionRevision++
             // Automatic reconnect can briefly report Disconnected while it owns the stop/start.
             // A pending explicit Stop takes precedence over that transition.
             val vpnRequested = pendingConnectionRequest?.connect ?: when (_connectionState.value) {
@@ -259,20 +261,29 @@ class VpnRepositoryImpl internal constructor(
         }
     }
 
-    override suspend fun saveAndConnectResolver(protocol: DnsProtocol, save: suspend () -> DnsServer?): DnsServer? {
+    override suspend fun saveAndConnectResolver(
+        protocol: DnsProtocol,
+        save: suspend () -> DnsServer?,
+        onSelectionSaved: (DnsServer, DnsProtocol) -> Unit
+    ) {
         invalidateSpeedTestRestoration()
         // The user committed the save, so replacing the dashboard cannot cancel it halfway.
-        return repositoryScope.async {
+        repositoryScope.async {
+            val selection = ++selectionRevision
             runConnectionRequest(connect = true) { isCurrent ->
                 val server = save()
-                if (!isCurrent()) return@runConnectionRequest null
+                if (selection != selectionRevision) return@runConnectionRequest
                 if (server == null) {
-                    if (_connectionState.value is ConnectionState.Connecting) {
+                    if (isCurrent() && _connectionState.value is ConnectionState.Connecting) {
                         _connectionState.value = ConnectionState.Disconnected
                     }
-                    return@runConnectionRequest null
+                    return@runConnectionRequest
                 }
-                if (applyResolverSelection(server, server.resolveSelectedProtocol(protocol), isCurrent)) server else null
+                val resolvedProtocol = server.resolveSelectedProtocol(protocol)
+                applyResolverSelection(server, resolvedProtocol, isCurrent) {
+                    // Stop cancels activation, but the selection is still the one we saved.
+                    if (selection == selectionRevision) onSelectionSaved(server, resolvedProtocol)
+                }
             }
         }.await()
     }
@@ -286,26 +297,25 @@ class VpnRepositoryImpl internal constructor(
     }
 
     private suspend fun applyResolverSelection(
-        server: DnsServer, protocol: DnsProtocol, isCurrent: () -> Boolean
-    ): Boolean {
-        val saved = saveResolverSelection(server, protocol)
-        if (!isCurrent()) return false
-        if (!saved) {
-            if (_connectionState.value !is ConnectionState.Connected) {
+        server: DnsServer, protocol: DnsProtocol, isCurrent: () -> Boolean,
+        onSelectionSaved: () -> Unit = {}
+    ) {
+        if (!saveResolverSelection(server, protocol)) {
+            if (isCurrent() && _connectionState.value !is ConnectionState.Connected) {
                 _connectionState.value = ConnectionState.Error("Could not save resolver selection")
             }
-            return false
+            return
         }
-        connectInternal(server, protocolOverride = protocol, isCurrent = isCurrent)
-        return isCurrent()
+        onSelectionSaved()
+        if (isCurrent()) connectInternal(server, protocolOverride = protocol, isCurrent = isCurrent)
     }
 
-    private suspend fun <T> runConnectionRequest(
-        connect: Boolean, execute: suspend (isCurrent: () -> Boolean) -> T
-    ): T {
+    private suspend fun runConnectionRequest(
+        connect: Boolean, execute: suspend (isCurrent: () -> Boolean) -> Unit
+    ) {
         val request = ConnectionRequest(userOperation.incrementAndGet(), connect)
         pendingConnectionRequest = request
-        return try {
+        try {
             operationMutex.withLock { execute { request.operation == userOperation.get() } }
         } finally {
             if (pendingConnectionRequest === request) pendingConnectionRequest = null
@@ -352,10 +362,7 @@ class VpnRepositoryImpl internal constructor(
             lastConnectedConfig = dnsConfig
             lastConnectedServer = server
 
-            val intent = Intent(context, DnsVpnService::class.java).apply {
-                action = DnsVpnService.ACTION_CONNECT
-                putExtra(DnsVpnService.EXTRA_DNS_CONFIG, dnsConfig)
-            }
+            val intent = DnsVpnService.connectionIntent(context, dnsConfig)
             val previousEvent = DnsVpnServiceEvents.events.replayCache.lastOrNull()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
