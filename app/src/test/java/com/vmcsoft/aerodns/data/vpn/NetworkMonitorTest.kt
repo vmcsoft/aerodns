@@ -114,7 +114,7 @@ class NetworkMonitorTest {
     @Test fun `a network lost before registration is a real arrival when it returns`() = runTest {
         every { manager.getNetworkCapabilities(any()) } returns validated()
         // Wi-Fi left between the snapshots, so its loss is never delivered.
-        every { manager.allNetworks } returnsMany listOf(arrayOf(mobile, wifi), arrayOf(mobile))
+        every { manager.allNetworks } returnsMany listOf(arrayOf(mobile, wifi), arrayOf(mobile), arrayOf(mobile, wifi))
         every { manager.registerNetworkCallback(any<NetworkRequest>(), capture(callback)) } answers {
             secondArg<ConnectivityManager.NetworkCallback>().onAvailable(mobile)
         }
@@ -175,6 +175,114 @@ class NetworkMonitorTest {
         runCurrent()
         assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
             NetworkState.Available(setOf(mobile, wifi))), states)
+    }
+
+    @Test fun `a stale vanished pair causes no extra events and a later return still reconnects`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        var reads = 0
+        var current = arrayOf(mobile, wifi)
+        every { manager.allNetworks } answers {
+            reads++
+            current.also { if (reads == 1) current = arrayOf(mobile) }
+        }
+        val states = observe()
+        callback.captured.onAvailable(mobile)
+        callback.captured.onAvailable(wifi)
+        callback.captured.onLost(wifi)
+        current = arrayOf(mobile, wifi)
+        callback.captured.onAvailable(wifi)
+        callback.captured.onLost(wifi)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile)),
+            NetworkState.Available(setOf(mobile, wifi)), NetworkState.Available(setOf(mobile))), states)
+        assertEquals(3, reads)
+    }
+
+    @Test fun `a stale vanished pair before survivor replays preserves one handover`() = runTest {
+        val ethernet = mockk<Network>()
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        every { manager.allNetworks } returnsMany listOf(
+            arrayOf(mobile, wifi, ethernet),
+            arrayOf(mobile, ethernet),
+            arrayOf(mobile, ethernet),
+        )
+        val states = observe()
+        callback.captured.onAvailable(wifi)
+        callback.captured.onLost(wifi)
+        callback.captured.onAvailable(mobile)
+        callback.captured.onAvailable(ethernet)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile)),
+            NetworkState.Available(setOf(mobile, ethernet), initial = true)), states)
+    }
+
+    @Test fun `a fast return before a stale vanished pair reconciles without flapping`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        var reads = 0
+        var current = arrayOf(mobile, wifi)
+        every { manager.allNetworks } answers {
+            reads++
+            current.also { if (reads == 1) current = arrayOf(mobile) }
+        }
+        val states = observe()
+        callback.captured.onAvailable(mobile)
+        current = arrayOf(mobile, wifi)
+        callback.captured.onAvailable(wifi)
+        callback.captured.onLost(wifi)
+        callback.captured.onAvailable(wifi)
+        current = arrayOf(mobile)
+        callback.captured.onLost(wifi)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile)),
+            NetworkState.Available(setOf(mobile, wifi)), NetworkState.Available(setOf(mobile))), states)
+        assertEquals(4, reads)
+    }
+
+    @Test fun `a genuine return with no stale pair later reports loss with bounded reads`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        var reads = 0
+        var current = arrayOf(mobile, wifi)
+        every { manager.allNetworks } answers {
+            reads++
+            current.also { if (reads == 1) current = arrayOf(mobile) }
+        }
+        every { manager.registerNetworkCallback(any<NetworkRequest>(), capture(callback)) } answers {
+            secondArg<ConnectivityManager.NetworkCallback>().onAvailable(mobile)
+        }
+        val states = observe()
+        current = arrayOf(mobile, wifi)
+        callback.captured.onAvailable(wifi)
+        current = arrayOf(mobile)
+        callback.captured.onLost(wifi)
+        current = arrayOf(mobile, wifi)
+        callback.captured.onAvailable(wifi)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
+            NetworkState.Available(setOf(mobile)), NetworkState.Available(setOf(mobile, wifi)),
+            NetworkState.Available(setOf(mobile)), NetworkState.Available(setOf(mobile, wifi))), states)
+        assertEquals(4, reads)
+    }
+
+    @Test fun `an unvalidated vanished handle in allNetworks is still treated as stale`() = runTest {
+        val unvalidated = mockk<NetworkCapabilities> {
+            every { hasCapability(any()) } answers { firstArg<Int>() != NetworkCapabilities.NET_CAPABILITY_VALIDATED }
+        }
+        var wifiCaps = validated()
+        every { manager.getNetworkCapabilities(mobile) } returns validated()
+        every { manager.getNetworkCapabilities(wifi) } answers { wifiCaps }
+        every { manager.allNetworks } answers { arrayOf(mobile, wifi) }
+        every { manager.registerNetworkCallback(any<NetworkRequest>(), capture(callback)) } answers {
+            secondArg<ConnectivityManager.NetworkCallback>().onAvailable(mobile)
+            wifiCaps = unvalidated
+        }
+        val states = observe()
+        callback.captured.onAvailable(wifi)
+        callback.captured.onLost(wifi)
+        wifiCaps = validated()
+        callback.captured.onAvailable(wifi)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
+            NetworkState.Available(setOf(mobile)), NetworkState.Available(setOf(mobile, wifi))), states)
     }
 
     @Test fun `a failed snapshot after registration unregisters its callback`() = runTest {

@@ -236,6 +236,75 @@ class VpnRepositoryRestoredReconnectTest {
         assertSame(profile, (repository.connectionState.value as ConnectionState.Connected).server)
     }
 
+    @Test fun `built-in DoH restore with canonical IPv4 and custom endpoint keeps its config without catalog IPv6`() = runTest {
+        coEvery { settings.getStoredResolver(cloudflare.id) } returns cloudflare
+        val customBuiltIn = DnsConnectionConfig(
+            cloudflare.id, cloudflare.name, DnsProtocol.DOH,
+            listOf("1.1.1.1", "1.0.0.1"),
+            dohUrl = "https://lab.example/dns-query",
+            customBootstrapIp = "192.0.2.53",
+            allowUntrustedCertificates = true,
+            connectionRequestId = "custom-builtin-doh-ipv4",
+            enableExperimentalPacketLoop = true
+        )
+        val repository = restoredRepository(customBuiltIn)
+
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, customBuiltIn)
+
+        assertEquals(listOf("1.1.1.1", "1.0.0.1"), rebuilt.upstreamAddresses)
+        assertEquals(customBuiltIn.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        assertNotSame(cloudflare, (repository.connectionState.value as ConnectionState.Connected).server)
+        assertEquals(rebuilt, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `built-in URL-only DoH restore keeps empty addresses and its persisted config`() = runTest {
+        coEvery { settings.getStoredResolver(cloudflare.id) } returns cloudflare
+        val urlOnly = DnsConnectionConfig(
+            cloudflare.id, cloudflare.name, DnsProtocol.DOH,
+            emptyList(),
+            dohUrl = "https://lab.example/dns-query",
+            customBootstrapIp = "192.0.2.53",
+            allowUntrustedCertificates = true,
+            connectionRequestId = "custom-builtin-doh-url-only",
+            enableExperimentalPacketLoop = true
+        )
+        val repository = restoredRepository(urlOnly)
+
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, urlOnly)
+
+        assertEquals(emptyList<String>(), rebuilt.upstreamAddresses)
+        assertEquals(urlOnly.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        assertNotSame(cloudflare, (repository.connectionState.value as ConnectionState.Connected).server)
+        assertEquals(rebuilt, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `newer independently emitted Established request with same ID replaces snapshot addresses before handover`() = runTest {
+        val repository = restoredRepository(restored)
+        val independent = restored.copy(
+            upstreamAddresses = listOf("192.0.2.99", "192.0.2.100"),
+            connectionRequestId = "independent-2"
+        )
+        active = independent
+        recovery = independent
+        check(events.tryEmit(DnsVpnServiceEvent.Established(independent)))
+        runCurrent()
+
+        val connectedBefore = repository.connectionState.value as ConnectionState.Connected
+        assertEquals(independent, connectedBefore.activeConfig)
+        assertEquals("192.0.2.99", connectedBefore.server.primary)
+        assertEquals("192.0.2.100", connectedBefore.server.secondary)
+
+        val rebuilt = handover(NetworkIpStack.DUAL_STACK, independent)
+
+        assertEquals(listOf("192.0.2.99", "192.0.2.100"), rebuilt.upstreamAddresses)
+        assertEquals(independent.copy(connectionRequestId = ""), rebuilt.copy(connectionRequestId = ""))
+        val connectedAfter = repository.connectionState.value as ConnectionState.Connected
+        assertEquals(rebuilt, connectedAfter.activeConfig)
+        assertEquals("192.0.2.99", connectedAfter.server.primary)
+        assertEquals("192.0.2.100", connectedAfter.server.secondary)
+        assertNull(connectedAfter.server.ipv6Primary)
+    }
+
     @Test fun `registration baseline is ignored and a handover restores every saved address`() = runTest {
         val repository = restoredRepository(restored)
         val cellular = mockk<Network>()

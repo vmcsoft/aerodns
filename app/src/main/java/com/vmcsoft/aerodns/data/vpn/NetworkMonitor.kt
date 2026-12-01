@@ -43,10 +43,13 @@ class NetworkMonitor @Inject constructor(
         // onAvailable. Those deliveries form the baseline; the first other membership
         // change ends it, so a later return of a baseline network is still a change.
         val registrationBaseline = validatedPhysicalNetworks().toMutableSet()
-        // A baseline network that vanished before its replay never reports its loss, and the
-        // running interface may have been built on it. The next publication of survivors is
-        // then one handover; further survivor replays remain baseline.
+        // A baseline network that vanished between snapshots may either never report its
+        // loss or already have a stale onAvailable/onLost pair queued on the connectivity
+        // thread. The next publication of survivors is one handover; further survivor
+        // replays remain baseline. Vanished handles are reconciled once per queued
+        // availability/loss against current framework membership.
         var baselineVanished = false
+        val vanishedBaseline = mutableSetOf<Network>()
         // Callbacks arrive on the connectivity thread; registration and reconciliation run
         // on the collector. Every membership change and publication holds this lock.
         val lock = Any()
@@ -60,8 +63,14 @@ class NetworkMonitor @Inject constructor(
             override fun onAvailable(network: Network) {
                 Log.d(TAG, "Physical network available: $network")
                 synchronized(lock) {
-                    val initial = registrationBaseline.remove(network)
-                    if (networks.add(network)) publish(initial)
+                    if (network !in networks) {
+                        if (network in vanishedBaseline && !isValidatedPhysicalNetwork(network)) {
+                            vanishedBaseline.remove(network)
+                        } else {
+                            val initial = registrationBaseline.remove(network)
+                            if (networks.add(network)) publish(initial)
+                        }
+                    }
                 }
             }
 
@@ -73,7 +82,9 @@ class NetworkMonitor @Inject constructor(
             override fun onLost(network: Network) {
                 Log.d(TAG, "Physical network lost: $network")
                 synchronized(lock) {
-                    if (networks.remove(network)) publish(initial = false)
+                    val ignoreStaleLoss = vanishedBaseline.remove(network) &&
+                        (network !in networks || isValidatedPhysicalNetwork(network))
+                    if (!ignoreStaleLoss && networks.remove(network)) publish(initial = false)
                 }
             }
         }
@@ -100,7 +111,12 @@ class NetworkMonitor @Inject constructor(
                 // second snapshot arrived after observation began and is a real change.
                 // Replayed networks already left the baseline, so a removal here is a
                 // baseline network that vanished without a callback.
-                if (registrationBaseline.retainAll(validatedPhysicalNetworks().toSet())) {
+                val postRegistration = validatedPhysicalNetworks().toSet()
+                for (network in registrationBaseline) {
+                    if (network !in postRegistration) vanishedBaseline += network
+                }
+                if (vanishedBaseline.isNotEmpty()) {
+                    registrationBaseline.removeAll(vanishedBaseline)
                     baselineVanished = true
                     // Survivors already replayed were published as baseline; report them once.
                     if (networks.isNotEmpty()) publish(initial = true)
@@ -115,15 +131,22 @@ class NetworkMonitor @Inject constructor(
         }
     }.distinctUntilChanged()
 
-    /** Networks currently matching the callback request. */
-    @Suppress("DEPRECATION")
-    private fun validatedPhysicalNetworks(): List<Network> = connectivityManager.allNetworks.filter { network ->
-        val capabilities = connectivityManager.getNetworkCapabilities(network)
+    private fun isValidatedPhysical(capabilities: NetworkCapabilities?): Boolean =
         capabilities != null &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+
+    /** Networks currently matching the callback request. */
+    @Suppress("DEPRECATION")
+    private fun validatedPhysicalNetworks(): List<Network> = connectivityManager.allNetworks.filter { network ->
+        isValidatedPhysical(connectivityManager.getNetworkCapabilities(network))
     }
+
+    @Suppress("DEPRECATION")
+    private fun isValidatedPhysicalNetwork(network: Network): Boolean =
+        network in connectivityManager.allNetworks &&
+            isValidatedPhysical(connectivityManager.getNetworkCapabilities(network))
 
     @Suppress("DEPRECATION")
     fun isNetworkAvailable(): Boolean = connectivityManager.allNetworks.any { network ->
