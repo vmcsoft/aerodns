@@ -181,6 +181,39 @@ class NetworkTransitionDeviceTest {
         }
     }
 
+    @Test fun observerCreatedAfterTheVpnKeepsItsInterface(): Unit = runBlocking {
+        val config = standard()
+        connect(config); healthy(config.serverId); assertLookup(42)
+        val replacements = linkedSetOf<String>()
+        val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+            DnsVpnServiceEvents.events.collect { event ->
+                if (event is DnsVpnServiceEvent.Established && event.config.connectionRequestId != config.connectionRequestId) {
+                    replacements += event.config.connectionRequestId
+                }
+            }
+        }
+        // As after a service-only restore, the VPN predates this observer's registration.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val preferences = PreferencesDataStore(context)
+            val capabilities = object : NetworkCapabilitiesRepository {
+                override suspend fun getActiveNetworkIpStack() = NetworkIpStack.IPv4_ONLY
+            }
+            val late = withContext(Dispatchers.Main.immediate) {
+                VpnRepositoryImpl(context, NetworkMonitor(context), capabilities,
+                    SettingsRepositoryImpl(preferences, DnsRepositoryImpl(preferences)), scope)
+            }
+            withTimeout(8000) { late.connectionState.first { it is ConnectionState.Connected && it.activeConfig == config } }
+            delay(4000)
+            assertEquals("Observer registration must not restart the VPN", emptySet<String>(), replacements)
+            assertTrue(hasVpn())
+            assertLookup(42)
+        } finally {
+            scope.cancel()
+            observer.cancel()
+        }
+    }
+
     private fun resolver(path: String): DnsServer {
         val config = doh(path)
         return DnsServer(
@@ -281,5 +314,120 @@ class NetworkTransitionDeviceTest {
     }
     private fun assertLookup(last: Int) { val result = lookup(); assertTrue("Unexpected system DNS attribution: $result", result.contains("192.0.2.$last)")) }
     private suspend fun await(timeout: Long, predicate: () -> Boolean) = withTimeout(timeout) { while (!predicate()) delay(100) }
+    private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
+}
+
+/**
+ * A persisted restore with no Dashboard, Tile or test-held repository. Nothing here touches the
+ * production repository, so in a fresh instrumentation process the only network observer is the
+ * one the restored service creates for itself. Runs alone, e.g. with
+ * `-e class com.vmcsoft.aerodns.RestoredServiceNetworkTransitionDeviceTest`.
+ */
+@RunWith(AndroidJUnit4::class)
+@SdkSuppress(minSdkVersion = 34)
+class RestoredServiceNetworkTransitionDeviceTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+    private val connectivity get() = context.getSystemService(ConnectivityManager::class.java)
+    private val args get() = InstrumentationRegistry.getArguments()
+    private var prepared = false
+
+    @Before fun prepare(): Unit = runBlocking {
+        assumeTrue("Only run on an explicitly opted-in disposable emulator", args.getString("ownedNetworkEmulator") == "true")
+        check(shell("getprop ro.kernel.qemu").trim() == "1")
+        assertNull(VpnService.prepare(context))
+        assertFalse(hasVpn())
+        prepared = true
+        shell("svc data disable")
+        shell("svc wifi enable")
+        waitFor(30000) { physical().any { validated(it) } }
+    }
+
+    @After fun cleanup(): Unit = runBlocking {
+        if (prepared) {
+            try {
+                // An unqualified stop, as from the notification, also retires the seeded record.
+                // Every service entry promotes itself, so a foreground start is always valid here.
+                context.startForegroundService(Intent(context, DnsVpnService::class.java).setAction(DnsVpnService.ACTION_DISCONNECT))
+                waitFor(8000) { !hasVpn() }
+            } finally {
+                shell("svc wifi enable")
+                shell("svc data enable")
+            }
+        }
+    }
+
+    @Test fun persistedRestoreRecoversTheSameResolverAfterValidatedHandover(): Unit = runBlocking {
+        val record = DnsConnectionConfig("controlled-restored", "Controlled Restored", DnsProtocol.STANDARD,
+            listOf("10.0.2.2"), connectionRequestId = "seeded-${System.nanoTime()}")
+        assertTrue(VpnRecoveryStore(context).save(record))
+
+        // Android's always-on/restart path: SERVICE_INTERFACE with only the persisted record.
+        context.startForegroundService(Intent(context, DnsVpnService::class.java).setAction(VpnService.SERVICE_INTERFACE))
+        val restored = withTimeout(8000) {
+            DnsVpnServiceEvents.events.first { it is DnsVpnServiceEvent.Established && it.config.serverId == record.serverId }
+        }.let { (it as DnsVpnServiceEvent.Established).config }
+        assertTrue(restored.connectionRequestId.startsWith("restored-"))
+        assertEquals(record.copy(connectionRequestId = ""), restored.copy(connectionRequestId = ""))
+        withTimeout(12000) {
+            DnsVpnServiceEvents.events.first { it is DnsVpnServiceEvent.Established && it.config == restored && it.health is DnsHealth.Healthy }
+        }
+        assertLookup(42)
+
+        val replacements = linkedSetOf<String>()
+        val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+            DnsVpnServiceEvents.events.collect { event ->
+                if (event is DnsVpnServiceEvent.Established && event.config.serverId == record.serverId &&
+                    event.config.connectionRequestId != restored.connectionRequestId) {
+                    replacements += event.config.connectionRequestId
+                }
+            }
+        }
+        val recovered = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(90000) {
+                DnsVpnServiceEvents.events.first {
+                    it is DnsVpnServiceEvent.Established && it.config.serverId == record.serverId &&
+                        it.config.connectionRequestId != restored.connectionRequestId && it.health is DnsHealth.Healthy
+                }
+            }.let { (it as DnsVpnServiceEvent.Established).config }
+        }
+        try {
+            val before = physical().toSet()
+            shell("svc wifi disable")
+            waitFor(15000) { physical().isEmpty() }
+            assertTrue("Loss alone must keep the restored VPN", hasVpn())
+            shell("svc wifi enable")
+            waitFor(30000) { physical().any { it !in before && validated(it) } }
+
+            val replacement = recovered.await()
+            assertEquals(record.copy(connectionRequestId = ""), replacement.copy(connectionRequestId = ""))
+            assertTrue(hasVpn())
+            assertLookup(42)
+            assertEquals(replacement.connectionRequestId, VpnRecoveryStore(context).load()?.connectionRequestId)
+            delay(4000)
+            assertEquals("One validated network return must establish exactly one replacement", 1, replacements.size)
+            assertLookup(42)
+        } finally {
+            recovered.cancel()
+            observer.cancel()
+        }
+    }
+
+    private fun validated(network: android.net.Network) =
+        connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+    private fun physical() = connectivity.allNetworks.filter {
+        val caps = connectivity.getNetworkCapabilities(it)
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+    private fun hasVpn() = connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+    // Same fresh, unbound OS lookup from a separate shell UID as NetworkTransitionDeviceTest.
+    private fun assertLookup(last: Int) {
+        val pipes = instrumentation.uiAutomation.executeShellCommandRwe("ping -c 1 -W 1 probe-${System.nanoTime()}.aerodns.test")
+        pipes[1].close()
+        val result = ParcelFileDescriptor.AutoCloseInputStream(pipes[0]).bufferedReader().use { it.readText() } +
+            ParcelFileDescriptor.AutoCloseInputStream(pipes[2]).bufferedReader().use { it.readText() }
+        assertTrue("Unexpected system DNS attribution: $result", result.contains("192.0.2.$last)"))
+    }
+    private suspend fun waitFor(timeout: Long, predicate: () -> Boolean) = withTimeout(timeout) { while (!predicate()) delay(100) }
     private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
 }

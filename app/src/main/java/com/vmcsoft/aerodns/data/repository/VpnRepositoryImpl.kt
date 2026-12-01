@@ -18,6 +18,7 @@ import com.vmcsoft.aerodns.domain.model.DnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.DnsHealth
 import com.vmcsoft.aerodns.domain.model.DnsProtocol
 import com.vmcsoft.aerodns.domain.model.DnsServer
+import com.vmcsoft.aerodns.domain.model.NetworkIpStack
 import com.vmcsoft.aerodns.domain.model.buildDnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.requiresPacketLoop
 import com.vmcsoft.aerodns.domain.model.resolveSelectedProtocol
@@ -34,6 +35,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,6 +73,13 @@ class VpnRepositoryImpl internal constructor(
     private val operationMutex = Mutex()
     private var lastConnectedServer: DnsServer? = null
     private var lastConnectedConfig: DnsConnectionConfig? = null
+    /**
+     * Full address plan of an adopted service-only restore, keyed to the [connectionRequestId]
+     * that owns it. The display [DnsServer] only holds two slots per family; [addresses] keeps
+     * every address known for the intent, in order, across handovers and speed-test resume.
+     */
+    private data class RestoredSnapshot(val connectionRequestId: String, val addresses: List<String>)
+    private var restoredSnapshot: RestoredSnapshot? = null
     private var reconnectOperation: Long? = null
     private val userOperation = AtomicLong()
     private data class ConnectionRequest(val operation: Long, val connect: Boolean)
@@ -79,7 +89,8 @@ class VpnRepositoryImpl internal constructor(
     private val restorationRevision = AtomicLong()
     private data class PausedConnection(
         val token: SpeedTestPause, val operation: Long, val revision: Long, val server: DnsServer,
-        val config: DnsConnectionConfig, val stopped: DnsVpnServiceEvent.Stopped
+        val config: DnsConnectionConfig, val knownAddresses: List<String>?,
+        val stopped: DnsVpnServiceEvent.Stopped
     )
     private var pausedConnection: PausedConnection? = null
 
@@ -93,9 +104,17 @@ class VpnRepositoryImpl internal constructor(
     init {
         // Monitor network changes and auto-reconnect
         repositoryScope.launch {
-            networkMonitor.networkState.collect { networkState ->
-                handleNetworkChange(networkState)
-            }
+            networkMonitor.networkState
+                // A refused callback registration or snapshot only ends automatic recovery.
+                // It must not crash the restoring service or drop its adopted connection.
+                // catch is upstream-only, so handler failures and cancellation still propagate.
+                .catch { error ->
+                    if (error is CancellationException || error !is RuntimeException) throw error
+                    Log.e(TAG, "Network observation stopped", error)
+                }
+                .collect { networkState ->
+                    handleNetworkChange(networkState)
+                }
         }
 
         repositoryScope.launch {
@@ -129,9 +148,13 @@ class VpnRepositoryImpl internal constructor(
                 // repository may adopt the latest service snapshot after restoration.
                 if (current != null && current.activeConfig != config && event.health != DnsHealth.Checking) return
                 if (current?.activeConfig == config && current.dnsHealth == event.health && current.controlPolicy == event.controlPolicy) return
-                val server = lastConnectedServer?.takeIf { it.id == config.serverId }
-                    ?: DnsProviderData.providers.firstOrNull { it.id == config.serverId }
-                    ?: config.toRestoredServer()
+                // Reuse the active profile only for the same established config; any independently
+                // emitted request is adopted from its own config, even when the server ID matches.
+                val server = lastConnectedServer?.takeIf { lastConnectedConfig == config }
+                    ?: DnsProviderData.providers.firstOrNull {
+                        it.id == config.serverId && it.isCanonicalFor(config)
+                    }?.also { restoredSnapshot = null }
+                    ?: adoptRestored(config, config.upstreamAddresses)
                 lastConnectedServer = server
                 lastConnectedConfig = config
                 _connectionState.value = ConnectionState.Connected(
@@ -146,6 +169,7 @@ class VpnRepositoryImpl internal constructor(
                     (event.config == null && _connectionState.value is ConnectionState.Connecting)) {
                     lastConnectedServer = null
                     lastConnectedConfig = null
+                    restoredSnapshot = null
                     _connectionState.value = ConnectionState.Error(event.message)
                 }
             }
@@ -163,6 +187,7 @@ class VpnRepositoryImpl internal constructor(
                     if (_connectionState.value is ConnectionState.Error && event.persistenceError == null) return
                     if (reconnectOperation == null || event.externalStop) {
                         lastConnectedServer = null
+                        restoredSnapshot = null
                     }
                     lastConnectedConfig = null
                     _connectionState.value = event.persistenceError?.let { ConnectionState.Error(it) }
@@ -175,6 +200,9 @@ class VpnRepositoryImpl internal constructor(
     private suspend fun handleNetworkChange(networkState: NetworkState) {
         when (networkState) {
             is NetworkState.Available -> {
+                // Networks present when observation began (including one started by a
+                // restored service) are the baseline the interface was built on.
+                if (networkState.initial) return
                 // Validated physical-network membership changed; preserve the active profile.
                 val currentState = _connectionState.value
                 if (currentState is ConnectionState.Connected && reconnectOperation == null) {
@@ -213,16 +241,31 @@ class VpnRepositoryImpl internal constructor(
                     Log.d(TAG, "Network not available, skipping reconnect")
                     return
                 }
+                // An adopted restore reconnects from its complete address list, never through the
+                // two-slot display profile. The plan is only committed when the restart dispatches.
+                val snapshot = restoredSnapshot?.takeIf { it.connectionRequestId == activeConfig.connectionRequestId }
+                val knownAddresses = snapshot?.let { knownAddressesFor(it.addresses, activeConfig) }
+                // The profile read can suspend while Stop or a newer choice arrives. Never stop
+                // a connection whose recovery record has already been retired or replaced.
+                if (operation != userOperation.get() || lastConnectedConfig != activeConfig ||
+                    !isRecoveryRecord(activeConfig)) return
 
                 // Disconnect and reconnect
                 Log.d(TAG, "Reconnecting to ${server.name}...")
-                if ((_connectionState.value as? ConnectionState.Connected)?.controlPolicy?.systemManaged != true) {
+                val systemManaged = (_connectionState.value as? ConnectionState.Connected)?.controlPolicy?.systemManaged == true
+                if (!systemManaged) {
                     if (!disconnectInternal(clearLastServer = false)) return
                     delay(RECONNECT_DELAY_MS)
                 }
-                if (operation != userOperation.get() ||
-                    VpnRecoveryStore(context).load()?.connectionRequestId != activeConfig.connectionRequestId) return
-                connectInternal(server, activeConfig, isCurrent = { operation == userOperation.get() })
+                val expectedConfig = if (systemManaged) activeConfig else null
+                if (operation != userOperation.get() || lastConnectedConfig != expectedConfig ||
+                    !isRecoveryRecord(activeConfig)) return
+                connectInternal(server, activeConfig, knownAddresses = knownAddresses,
+                    isCurrent = {
+                        operation == userOperation.get() &&
+                            lastConnectedConfig == expectedConfig &&
+                            isRecoveryRecord(activeConfig)
+                    })
 
             } catch (e: Exception) {
                 Log.e(TAG, "Error during reconnect", e)
@@ -232,6 +275,50 @@ class VpnRepositoryImpl internal constructor(
             }
         }
     }
+
+    private fun isRecoveryRecord(config: DnsConnectionConfig): Boolean =
+        VpnRecoveryStore(context).load()?.connectionRequestId == config.connectionRequestId
+
+    /**
+     * A restored record only holds the addresses chosen for the network it started on.
+     * When every family known for the restore (not just those the running config uses)
+     * still matches the saved profile exactly, in order, append only the family it lacks.
+     * Known addresses, their order, protocol, endpoint and TLS choice always come from the
+     * restore. A profile that is missing, unreadable or edited since then (reordered,
+     * replaced or added addresses) adds nothing.
+     */
+    private suspend fun knownAddressesFor(known: List<String>, active: DnsConnectionConfig): List<String> {
+        if (known.isEmpty()) return known
+        val knownIpv4 = known.filterNot { ':' in it }
+        val knownIpv6 = known.filter { ':' in it }
+        if (knownIpv4.isNotEmpty() && knownIpv6.isNotEmpty()) return known
+        val stored = try {
+            settingsRepository.getStoredResolver(active.serverId)
+        } catch (error: IOException) {
+            Log.e(TAG, "Could not read the saved resolver; reconnecting with the active snapshot", error)
+            null
+        } ?: return known
+        val storedIpv4 = listOfNotNull(stored.primary.takeIf { it.isNotBlank() }, stored.secondary)
+        val storedIpv6 = listOfNotNull(stored.ipv6Primary, stored.ipv6Secondary)
+        val represented = listOf(knownIpv4 to storedIpv4, knownIpv6 to storedIpv6).filter { it.first.isNotEmpty() }
+        val unchanged = stored.isCustom && represented.isNotEmpty() &&
+            represented.all { (actual, saved) -> actual == saved } &&
+            when (active.protocol) {
+                DnsProtocol.STANDARD -> true
+                DnsProtocol.DOH -> stored.dohUrl == active.dohUrl &&
+                    stored.customBootstrapIp?.takeIf { it.isNotBlank() } == active.customBootstrapIp?.takeIf { it.isNotBlank() } &&
+                    stored.allowUntrustedCertificates == active.allowUntrustedCertificates
+                DnsProtocol.DOT -> stored.dotHostname == active.dotHostname
+            }
+        if (!unchanged) return known
+        return known + if (knownIpv4.isEmpty()) storedIpv4 else storedIpv6
+    }
+
+    /** Adopts a service-only restore: a display profile plus its request-keyed address plan. */
+    private fun adoptRestored(config: DnsConnectionConfig, addresses: List<String>): DnsServer =
+        config.copy(upstreamAddresses = addresses).toRestoredServer().also {
+            restoredSnapshot = RestoredSnapshot(config.connectionRequestId, addresses)
+        }
 
     override suspend fun connect(server: DnsServer) {
         requestConnection { server to null }
@@ -348,7 +435,7 @@ class VpnRepositoryImpl internal constructor(
     private suspend fun connectInternal(
         server: DnsServer, restoredConfig: DnsConnectionConfig? = null,
         restoreExactConfig: Boolean = false, protocolOverride: DnsProtocol? = null,
-        isCurrent: () -> Boolean = { true }
+        knownAddresses: List<String>? = null, isCurrent: () -> Boolean = { true }
     ) {
         if ((_connectionState.value as? ConnectionState.Connected)?.controlPolicy?.systemManaged == false) {
             if (!disconnectInternal(clearLastServer = true) &&
@@ -360,30 +447,70 @@ class VpnRepositoryImpl internal constructor(
         _connectionState.value = ConnectionState.Connecting
 
         try {
-            val dnsConfig = if (restoredConfig != null && restoreExactConfig) {
-                restoredConfig.copy(connectionRequestId = buildConnectionRequestId(server))
-            } else {
-                val stack = networkCapabilitiesRepository.getActiveNetworkIpStack()
-                val selectedProtocol = restoredConfig?.protocol ?: server.resolveSelectedProtocol(
-                    protocolOverride ?: settingsRepository.getSelectedDnsProtocol()
-                )
-                val enablePacketLoop = restoredConfig?.enableExperimentalPacketLoop
-                    ?: (settingsRepository.isExperimentalPacketLoopEnabled() || selectedProtocol.requiresPacketLoop())
-                buildDnsConnectionConfig(server, stack, selectedProtocol).getOrElse { error ->
-                    Log.e(TAG, "Invalid DNS config for ${server.name} on network $stack", error)
-                    _connectionState.value = retainedConnection ?: ConnectionState.Error(
-                        error.message ?: "No compatible DNS addresses for current network"
+            val dnsConfig = when {
+                restoredConfig != null && restoreExactConfig ->
+                    restoredConfig.copy(connectionRequestId = buildConnectionRequestId(server))
+                restoredConfig != null && knownAddresses != null ->
+                    // Every known address, chosen and ordered for this network as a profile would be.
+                    restoredConfig.copy(
+                        upstreamAddresses = knownAddresses.orderedFor(networkCapabilitiesRepository.getActiveNetworkIpStack()),
+                        connectionRequestId = buildConnectionRequestId(server)
                     )
-                    return
-                }.copy(
-                    connectionRequestId = buildConnectionRequestId(server),
-                    enableExperimentalPacketLoop = enablePacketLoop
-                )
+                restoredConfig != null -> {
+                    val upstreamAddresses = if (restoredConfig.upstreamAddresses.isEmpty()) {
+                        emptyList()
+                    } else {
+                        val stack = networkCapabilitiesRepository.getActiveNetworkIpStack()
+                        buildDnsConnectionConfig(server, stack, restoredConfig.protocol).getOrElse { error ->
+                            Log.e(TAG, "Invalid DNS config for ${server.name} on network $stack", error)
+                            _connectionState.value = retainedConnection ?: ConnectionState.Error(
+                                error.message ?: "No compatible DNS addresses for current network"
+                            )
+                            return
+                        }.upstreamAddresses
+                    }
+                    restoredConfig.copy(
+                        upstreamAddresses = upstreamAddresses,
+                        connectionRequestId = buildConnectionRequestId(server)
+                    )
+                }
+                else -> {
+                    val stack = networkCapabilitiesRepository.getActiveNetworkIpStack()
+                    val selectedProtocol = server.resolveSelectedProtocol(
+                        protocolOverride ?: settingsRepository.getSelectedDnsProtocol()
+                    )
+                    val enablePacketLoop = settingsRepository.isExperimentalPacketLoopEnabled() ||
+                        selectedProtocol.requiresPacketLoop()
+                    buildDnsConnectionConfig(server, stack, selectedProtocol).getOrElse { error ->
+                        Log.e(TAG, "Invalid DNS config for ${server.name} on network $stack", error)
+                        _connectionState.value = retainedConnection ?: ConnectionState.Error(
+                            error.message ?: "No compatible DNS addresses for current network"
+                        )
+                        return
+                    }.copy(
+                        connectionRequestId = buildConnectionRequestId(server),
+                        enableExperimentalPacketLoop = enablePacketLoop
+                    )
+                }
             }
             // Preferences/network reads can suspend while a newer choice is made.
-            if (!isCurrent()) return
+            if (!isCurrent()) {
+                if (_connectionState.value is ConnectionState.Connecting) {
+                    _connectionState.value = retainedConnection ?: ConnectionState.Disconnected
+                }
+                return
+            }
             lastConnectedConfig = dnsConfig
-            lastConnectedServer = server
+            lastConnectedServer = when {
+                // Handover and exact speed-test resume carry the snapshot plan to the new request.
+                restoredConfig != null && knownAddresses != null -> if (restoreExactConfig) {
+                    server.also { restoredSnapshot = RestoredSnapshot(dnsConfig.connectionRequestId, knownAddresses) }
+                } else {
+                    adoptRestored(dnsConfig, knownAddresses)
+                }
+                // Any non-snapshot connection supersedes stale snapshot state.
+                else -> server.also { restoredSnapshot = null }
+            }
 
             val intent = DnsVpnService.connectionIntent(context, dnsConfig)
             val previousEvent = DnsVpnServiceEvents.events.replayCache.lastOrNull()
@@ -401,11 +528,13 @@ class VpnRepositoryImpl internal constructor(
                 }
                 is DnsVpnServiceEvent.Failed -> {
                     lastConnectedConfig = null
+                    restoredSnapshot = null
                     _connectionState.value = ConnectionState.Error(event.message)
                 }
                 is DnsVpnServiceEvent.Stopped -> handleServiceEvent(event)
                 else -> {
                     lastConnectedConfig = null
+                    restoredSnapshot = null
                     // Cancel only this timed-out attempt, never a newer service connection.
                     context.startService(Intent(context, DnsVpnService::class.java).apply {
                         action = DnsVpnService.ACTION_DISCONNECT
@@ -417,6 +546,7 @@ class VpnRepositoryImpl internal constructor(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to connect", e)
             lastConnectedConfig = null
+            restoredSnapshot = null
             _connectionState.value = ConnectionState.Error(e.message ?: "Failed to connect")
         }
     }
@@ -452,6 +582,7 @@ class VpnRepositoryImpl internal constructor(
             }
             if (clearLastServer) {
                 lastConnectedServer = null
+                restoredSnapshot = null
             }
             lastConnectedConfig = null
             _connectionState.value = stopped.persistenceError?.let { ConnectionState.Error(it) }
@@ -480,6 +611,7 @@ class VpnRepositoryImpl internal constructor(
                 val connected = _connectionState.value as? ConnectionState.Connected ?: return@withLock null
                 check(!connected.controlPolicy.systemManaged) { "Check Android VPN settings and turn off Always-on VPN before running a speed test." }
                 val config = connected.activeConfig ?: return@withLock null
+                val knownAddresses = restoredSnapshot?.takeIf { it.connectionRequestId == config.connectionRequestId }?.addresses
                 check(disconnectInternal(clearLastServer = true)) { "VPN did not stop for the speed test" }
                 val stopped = DnsVpnServiceEvents.events.replayCache.lastOrNull() as? DnsVpnServiceEvent.Stopped
                 if (operation != userOperation.get() || revision != restorationRevision.get()) return@withLock null
@@ -487,7 +619,9 @@ class VpnRepositoryImpl internal constructor(
                     "VPN did not stop for the speed test"
                 }
                 SpeedTestPause().also { token ->
-                    pausedConnection = PausedConnection(token, operation, revision, connected.server, config, requireNotNull(stopped))
+                    pausedConnection = PausedConnection(
+                        token, operation, revision, connected.server, config, knownAddresses, requireNotNull(stopped)
+                    )
                 }
             }
         }
@@ -502,6 +636,7 @@ class VpnRepositoryImpl internal constructor(
                     _connectionState.value != ConnectionState.Disconnected ||
                     DnsVpnServiceEvents.events.replayCache.lastOrNull() !== saved.stopped) return@withLock
                 connectInternal(saved.server, saved.config, restoreExactConfig = true,
+                    knownAddresses = saved.knownAddresses,
                     isCurrent = { saved.operation == userOperation.get() && saved.revision == restorationRevision.get() })
             }
         }
@@ -544,6 +679,43 @@ class VpnRepositoryImpl internal constructor(
     private fun buildConnectionRequestId(server: DnsServer): String {
         return "${server.id}-${System.currentTimeMillis()}-${System.nanoTime()}"
     }
+}
+
+/** getOrderedDnsAddresses for a complete list: same family preference and fallback, order kept. */
+private fun List<String>.orderedFor(stack: NetworkIpStack): List<String> {
+    val ipv4 = filterNot { ':' in it }
+    val ipv6 = filter { ':' in it }
+    return when (stack) {
+        NetworkIpStack.IPv4_ONLY -> ipv4.ifEmpty { ipv6 }
+        NetworkIpStack.IPv6_ONLY -> ipv6.ifEmpty { ipv4 }
+        NetworkIpStack.DUAL_STACK -> ipv6 + ipv4
+    }
+}
+
+/**
+ * True when [config] carries at least one address, every address family present in [config] is
+ * exactly this resolver's canonical list for that family in order, and its protocol, endpoint,
+ * bootstrap IP and TLS policy match this built-in preset. A filtered single-family canonical
+ * record still matches so the provider can supply the family it lacks; URL-only or customized
+ * records are adopted as snapshots instead.
+ */
+private fun DnsServer.isCanonicalFor(config: DnsConnectionConfig): Boolean {
+    if (config.upstreamAddresses.isEmpty() || config.protocol !in supportedProtocols) return false
+    val ipv4 = config.upstreamAddresses.filterNot { ':' in it }
+    val ipv6 = config.upstreamAddresses.filter { ':' in it }
+    val canonicalAddresses =
+        (ipv4.isEmpty() || ipv4 == listOfNotNull(primary.takeIf { it.isNotBlank() }, secondary)) &&
+        (ipv6.isEmpty() || ipv6 == listOfNotNull(ipv6Primary, ipv6Secondary))
+    val canonicalProtocol = when (config.protocol) {
+        DnsProtocol.STANDARD -> true
+        DnsProtocol.DOH -> dohUrl == config.dohUrl &&
+            customBootstrapIp?.takeIf { it.isNotBlank() } == config.customBootstrapIp?.takeIf { it.isNotBlank() } &&
+            allowUntrustedCertificates == config.allowUntrustedCertificates
+        DnsProtocol.DOT -> dotHostname == config.dotHostname &&
+            customBootstrapIp?.takeIf { it.isNotBlank() } == config.customBootstrapIp?.takeIf { it.isNotBlank() } &&
+            allowUntrustedCertificates == config.allowUntrustedCertificates
+    }
+    return canonicalAddresses && canonicalProtocol
 }
 
 private fun DnsConnectionConfig.toRestoredServer(): DnsServer {

@@ -30,6 +30,9 @@ import com.vmcsoft.aerodns.domain.model.DnsServer
 import com.vmcsoft.aerodns.domain.model.VpnControlPolicy
 import com.vmcsoft.aerodns.domain.model.DnsHealth
 import com.vmcsoft.aerodns.domain.model.statusDescription
+import com.vmcsoft.aerodns.domain.repository.VpnRepository
+import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
@@ -43,7 +46,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import java.io.Serializable
 
+@AndroidEntryPoint
 class DnsVpnService : VpnService() {
+
+    // The dashboard and tile share this singleton; Lazy keeps ordinary starts from creating it.
+    @Inject
+    lateinit var vpnRepository: dagger.Lazy<VpnRepository>
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var isRunning = false
@@ -158,10 +166,12 @@ class DnsVpnService : VpnService() {
                     } else currentDnsConfig?.let(::updateForegroundNotification)
                 }
                 null, SERVICE_INTERFACE -> {
-                    val config = currentDnsConfig ?: recoveryStore.load()?.copy(
+                    val restored = if (currentDnsConfig == null) recoveryStore.load()?.copy(
                         connectionRequestId = "restored-${System.nanoTime()}"
-                    )
+                    ) else null
+                    val config = currentDnsConfig ?: restored
                     if (config == null) stopVpn() else startVpn(config)
+                    if (restored != null && isRunning && currentDnsConfig == restored) observeRestoredConnection()
                 }
                 else -> {
                     // An unknown command must not restore an inactive connection.
@@ -176,6 +186,20 @@ class DnsVpnService : VpnService() {
             abortConnectStartup(currentDnsConfig, e.message ?: "Failed to start VPN")
         }
         return if (isRunning) START_STICKY else START_NOT_STICKY
+    }
+
+    /**
+     * A persisted restore may run in a new process with no dashboard or tile. Create the
+     * process-wide repository after Established is replayable, so it adopts this connection
+     * and its single network observer treats current networks as the baseline.
+     */
+    private fun observeRestoredConnection() {
+        try {
+            vpnRepository.get()
+        } catch (e: RuntimeException) {
+            // Observation is best effort; never tear down the restored interface for it.
+            Log.e(TAG, "Could not start network observation for the restored VPN", e)
+        }
     }
 
     private fun resolveLegacyDnsConfig(intent: Intent): DnsConnectionConfig? {

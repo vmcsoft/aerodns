@@ -12,6 +12,8 @@ interface SettingsRepository {
     suspend fun getLastConnectedDnsId(): String?
     suspend fun setLastConnectedDnsId(id: String)
     suspend fun getSelectedResolver(): Pair<DnsServer, DnsProtocol>?
+    /** The saved resolver with this ID, independent of the current selection. */
+    suspend fun getStoredResolver(id: String): DnsServer?
     suspend fun isExperimentalPacketLoopEnabled(): Boolean
     suspend fun setExperimentalPacketLoopEnabled(enabled: Boolean)
 }
