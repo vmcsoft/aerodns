@@ -105,6 +105,22 @@ class VpnRecoveryStoreTest {
         verify(exactly = 2) { editor.commit() }
     }
 
+    @Test fun `dashboard stop retries a failed clear without changing the initial generation`() {
+        assertTrue(store.save(config))
+        val initial = store.startGeneration()
+        assertNull(values[VpnRecoveryStore.STOP_GENERATION_KEY])
+        val writes = mutableListOf<Map<String, Any?>>()
+        every { editor.commit() } answers {
+            writes += values.toMap()
+            writes.size == 2
+        }
+
+        assertTrue(store.clear())
+        assertEquals(listOf(emptyMap(), mapOf(VpnRecoveryStore.STOP_GENERATION_KEY to initial)), writes)
+        assertEquals(initial, store.startGeneration())
+        assertNull(store.load())
+    }
+
     @Test fun `missing or unsupported schema fails closed`() {
         assertNull(store.load())
         store.save(config)

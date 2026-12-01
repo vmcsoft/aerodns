@@ -64,8 +64,9 @@ internal class VpnRecoveryStore(private val preferences: SharedPreferences) {
         // A Stop must retire its active recovery record and older queued starts in the same commit.
         val generation = if (invalidateQueuedStarts) UUID.randomUUID().toString() else savedGeneration()
         if (replaceRecord(generation).commit()) return true
-        // Retry the same Stop once. SharedPreferences can update memory even if the disk write failed.
-        return invalidateQueuedStarts && replaceRecord(generation).commit()
+        // The first write can empty the in-memory map even if the disk write fails.
+        // Store the equivalent initial generation if needed so an empty retry still writes to disk.
+        return replaceRecord(generation ?: INITIAL_GENERATION).commit()
     }
 
     private fun replaceRecord(generation: String?): SharedPreferences.Editor = preferences.edit().clear().apply {
