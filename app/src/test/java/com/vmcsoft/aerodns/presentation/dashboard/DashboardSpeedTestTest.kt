@@ -223,6 +223,11 @@ class DashboardSpeedTestTest {
             invalidateSpeedTestRestoration(); calls += "connect:${server.id}"
             connectionState.value = ConnectionState.Connected(server, 1)
         }
+        override suspend fun connectSelected(fallback: DnsServer?): Boolean {
+            val server = fallback ?: return false
+            connect(server)
+            return true
+        }
         override suspend fun disconnect() {
             invalidateSpeedTestRestoration(); calls += "disconnect"
             connectionState.value = ConnectionState.Disconnected

@@ -59,11 +59,17 @@ class PreferencesDataStore @Inject constructor(
     }
 
     val selectedDnsProtocol: Flow<DnsProtocol> = context.dataStore.data
-        .map { preferences ->
-            preferences[SELECTED_DNS_PROTOCOL]?.let { protocolName ->
-                runCatching { DnsProtocol.valueOf(protocolName) }.getOrNull()
-            } ?: DnsProtocol.STANDARD
-        }
+        .map { it.selectedProtocol() }
+
+    suspend fun getSelectedResolverPreferences(): Pair<String?, DnsProtocol> {
+        val preferences = context.dataStore.data.first()
+        return preferences[SELECTED_DNS_ID] to preferences.selectedProtocol()
+    }
+
+    private fun Preferences.selectedProtocol(): DnsProtocol =
+        this[SELECTED_DNS_PROTOCOL]?.let { protocolName ->
+            runCatching { DnsProtocol.valueOf(protocolName) }.getOrNull()
+        } ?: DnsProtocol.STANDARD
 
     suspend fun setSelectedDnsProtocol(protocol: DnsProtocol) {
         context.dataStore.edit { preferences ->

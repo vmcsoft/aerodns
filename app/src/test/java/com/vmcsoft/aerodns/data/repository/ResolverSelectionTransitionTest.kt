@@ -103,12 +103,16 @@ class ResolverSelectionTransitionTest {
         every { context.getSharedPreferences(any(), any()) } returns mockk()
         mockkConstructor(VpnRecoveryStore::class)
         every { anyConstructed<VpnRecoveryStore>().load() } answers { recoveryConfig }
+        every { anyConstructed<VpnRecoveryStore>().startGeneration() } returns "test-generation"
         coEvery { capabilities.getActiveNetworkIpStack() } returns NetworkIpStack.IPv4_ONLY
         coEvery { preferences.getSelectedDnsId() } coAnswers { savedId }
         coEvery { preferences.getSelectedDnsProtocol() } coAnswers { savedProtocol }
         coEvery { preferences.setSelectedDnsId(any()) } coAnswers { savedId = firstArg() }
         coEvery { preferences.setSelectedDnsProtocol(any()) } coAnswers { savedProtocol = firstArg() }
         coEvery { settings.getSelectedDnsProtocol() } coAnswers { savedProtocol }
+        coEvery { settings.getSelectedResolver() } coAnswers {
+            listOf(original, replacement).find { it.id == savedId }?.let { it to savedProtocol }
+        }
         coEvery { settings.isExperimentalPacketLoopEnabled() } returns false
         coEvery { settings.setSelectedResolver(any(), any()) } coAnswers {
             savedId = firstArg()
@@ -337,6 +341,32 @@ class ResolverSelectionTransitionTest {
         assertEquals(DnsProtocol.STANDARD, dashboard.selectedProtocol.value)
         assertEquals(latest.id, active?.serverId)
         assertEquals(listOf(original.id, latest.id), startedResolvers)
+    }
+
+    @Test fun `Start tapped during the custom selection write opens the saved resolver`() = runTest {
+        val (repository, dashboard) = startDashboard()
+        repository.connect(original)
+        val finishWrite = holdSelectionWrite(replacement, DnsProtocol.DOH)
+        saveAndConnectReplacement(dashboard)
+        runCurrent()
+
+        events.emit(DnsVpnServiceEvent.Stopped(active, externalStop = true))
+        active = null
+        recoveryConfig = null
+        runCurrent()
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
+        assertEquals(original, dashboard.selectedServer.value)
+
+        dashboard.onConnectToggle()
+        runCurrent()
+        assertEquals(listOf(original.id), startedResolvers)
+        finishWrite.complete(Unit)
+        runCurrent()
+
+        assertEquals(replacement, dashboard.selectedServer.value)
+        assertEquals(DnsProtocol.DOH, dashboard.selectedProtocol.value)
+        assertReplacement(repository)
+        assertEquals(listOf(original.id, replacement.id), startedResolvers)
     }
 
     private fun saveAndConnectReplacement(dashboard: DashboardViewModel) {

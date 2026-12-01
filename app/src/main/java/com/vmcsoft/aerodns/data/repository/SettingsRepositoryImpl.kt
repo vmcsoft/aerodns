@@ -43,17 +43,12 @@ class SettingsRepositoryImpl @Inject constructor(
         preferencesDataStore.setLastConnectedDnsId(id)
     }
 
-    override suspend fun getLastConnectedServer(): DnsServer? {
-        val lastId = getSelectedDnsId() ?: return null
-
-        // Try to find in predefined servers first
-        val predefinedServer = dnsRepository.getPreDefinedServers().find { it.id == lastId }
-        if (predefinedServer != null) {
-            return predefinedServer
-        }
-
-        // Try custom servers
-        return dnsRepository.getCustomServers().find { it.id == lastId }
+    override suspend fun getSelectedResolver(): Pair<DnsServer, DnsProtocol>? {
+        val (id, protocol) = preferencesDataStore.getSelectedResolverPreferences()
+        if (id == null) return null
+        val server = dnsRepository.getPreDefinedServers().find { it.id == id }
+            ?: dnsRepository.getCustomServers().find { it.id == id }
+        return server?.let { it to protocol }
     }
 
     override suspend fun isExperimentalPacketLoopEnabled(): Boolean {

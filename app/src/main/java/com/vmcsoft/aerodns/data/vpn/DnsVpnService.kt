@@ -42,7 +42,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import java.io.Serializable
-import java.util.UUID
 
 class DnsVpnService : VpnService() {
 
@@ -102,14 +101,13 @@ class DnsVpnService : VpnService() {
         const val EXTRA_DNS_ADDRESSES = "extra_dns_addresses"
 
         private const val EXTRA_CONNECTION_START_TOKEN = "extra_connection_start_token"
-        private var connectionStartToken = UUID.randomUUID().toString()
 
         // Both the repository and service handle these commands on the app main thread.
         internal fun connectionIntent(context: Context, config: DnsConnectionConfig): Intent =
             Intent(context, DnsVpnService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_DNS_CONFIG, config)
-                putExtra(EXTRA_CONNECTION_START_TOKEN, connectionStartToken)
+                putExtra(EXTRA_CONNECTION_START_TOKEN, VpnRecoveryStore(context).startGeneration())
             }
     }
 
@@ -129,7 +127,7 @@ class DnsVpnService : VpnService() {
             when (intent?.action) {
                 ACTION_CONNECT -> {
                     val token = intent.getStringExtra(EXTRA_CONNECTION_START_TOKEN)
-                    if (token != null && token != connectionStartToken) {
+                    if (token != null && token != recoveryStore.startGeneration()) {
                         // An external Stop overtook this start in Android's command queue.
                         // Finish this idle foreground start without touching newer recovery or VPN state.
                         if (!isRunning && stopSelfResult(startId)) {
@@ -320,10 +318,9 @@ class DnsVpnService : VpnService() {
         emitEvent: Boolean = true,
         externalStop: Boolean = false
     ) {
-        if (externalStop) connectionStartToken = UUID.randomUUID().toString()
         val stoppedConfig = currentDnsConfig
         try {
-            if (clearRecovery && !recoveryStore.clear()) {
+            if (clearRecovery && !recoveryStore.clear(invalidateQueuedStarts = externalStop)) {
                 Log.e(TAG, "Could not persist cleared VPN recovery state")
             }
         } finally {

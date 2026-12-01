@@ -232,10 +232,31 @@ class VpnRepositoryImpl internal constructor(
     }
 
     override suspend fun connect(server: DnsServer) {
+        requestConnection { server to null }
+    }
+
+    override suspend fun connectSelected(fallback: DnsServer?): Boolean = requestConnection {
+        settingsRepository.getSelectedResolver() ?: fallback?.let { it to null }
+    }
+
+    private suspend fun requestConnection(resolve: suspend () -> Pair<DnsServer, DnsProtocol?>?): Boolean {
         // Serialize state mutations with service events, while keeping the caller's cancellation.
-        withContext(repositoryScope.coroutineContext.minusKey(Job)) {
+        return withContext(repositoryScope.coroutineContext.minusKey(Job)) {
             runConnectionRequest(connect = true) { isCurrent ->
-                if (isCurrent()) connectInternal(server, isCurrent = isCurrent)
+                if (!isCurrent()) return@runConnectionRequest true
+                val selection = try {
+                    resolve()
+                } catch (error: IOException) {
+                    Log.e(TAG, "Could not read the selected resolver", error)
+                    if (isCurrent() && _connectionState.value !is ConnectionState.Connected) {
+                        _connectionState.value = ConnectionState.Error("Could not read the selected resolver")
+                    }
+                    return@runConnectionRequest true
+                }
+                if (!isCurrent()) return@runConnectionRequest true
+                val (server, protocol) = selection ?: return@runConnectionRequest false
+                connectInternal(server, protocolOverride = protocol, isCurrent = isCurrent)
+                true
             }
         }
     }
@@ -310,12 +331,12 @@ class VpnRepositoryImpl internal constructor(
         if (isCurrent()) connectInternal(server, protocolOverride = protocol, isCurrent = isCurrent)
     }
 
-    private suspend fun runConnectionRequest(
-        connect: Boolean, execute: suspend (isCurrent: () -> Boolean) -> Unit
-    ) {
+    private suspend fun <T> runConnectionRequest(
+        connect: Boolean, execute: suspend (isCurrent: () -> Boolean) -> T
+    ): T {
         val request = ConnectionRequest(userOperation.incrementAndGet(), connect)
         pendingConnectionRequest = request
-        try {
+        return try {
             operationMutex.withLock { execute { request.operation == userOperation.get() } }
         } finally {
             if (pendingConnectionRequest === request) pendingConnectionRequest = null

@@ -177,9 +177,7 @@ class DashboardViewModel @Inject constructor(
                     vpnRepository.disconnect()
                 }
                 is ConnectionState.Disconnected, is ConnectionState.Error -> {
-                    _selectedServer.value?.let { server ->
-                        vpnRepository.connect(server)
-                    }
+                    vpnRepository.connectSelected(fallback = _selectedServer.value)
                 }
                 is ConnectionState.Disconnecting -> {
                     // Do nothing while disconnecting

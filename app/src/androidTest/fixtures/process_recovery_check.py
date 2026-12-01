@@ -38,7 +38,10 @@ def main():
 
     def record():
         raw = adb("shell", "run-as", PACKAGE, "cat", "shared_prefs/vpn_recovery.xml", check=False)
-        return {e.attrib["name"]: e.attrib.get("value", e.text or "") for e in ET.fromstring(raw)} if raw else {}
+        if not raw:
+            return {}
+        return {e.attrib["name"]: e.attrib.get("value", e.text or "")
+                for e in ET.fromstring(raw) if e.attrib["name"] != "stopGeneration"}
 
     def snapshot():
         notifications = adb("shell", "dumpsys", "notification", "--noredact")

@@ -15,8 +15,6 @@ import com.vmcsoft.aerodns.domain.model.ConnectionState
 import com.vmcsoft.aerodns.domain.model.DnsHealth
 import com.vmcsoft.aerodns.domain.model.statusText
 import com.vmcsoft.aerodns.domain.model.statusDescription
-import com.vmcsoft.aerodns.domain.model.DnsServer
-import com.vmcsoft.aerodns.domain.repository.SettingsRepository
 import com.vmcsoft.aerodns.domain.repository.VpnRepository
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -37,12 +35,6 @@ class DnsTileService : TileService() {
 
     @Inject
     lateinit var vpnRepository: VpnRepository
-
-    @Inject
-    lateinit var settingsRepository: SettingsRepository
-
-    @Inject
-    lateinit var dnsRepository: com.vmcsoft.aerodns.domain.repository.DnsRepository
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var stateObservationJob: Job? = null
@@ -102,28 +94,9 @@ class DnsTileService : TileService() {
                             return@launch
                         }
 
-                        // Get the last selected DNS server
-                        val selectedDnsId = settingsRepository.getSelectedDnsId()
-                        Log.d(TAG, "Selected DNS ID: $selectedDnsId")
-
-                        if (selectedDnsId != null) {
-                            // Get the DNS server from repository
-                            val dnsServer = getDnsServerById(selectedDnsId)
-                            Log.d(TAG, "DNS Server found: ${dnsServer?.name}")
-
-                            if (dnsServer != null) {
-                                Log.i(TAG, "Connecting to ${dnsServer.name}")
-                                vpnRepository.connect(dnsServer)
-                            } else {
-                                Log.w(TAG, "No DNS server found for ID: $selectedDnsId")
-                                updateTileUnavailable()
-                                // Open app to select DNS
-                                openAppAndCollapse()
-                            }
-                        } else {
-                            Log.w(TAG, "No DNS server selected")
+                        if (!vpnRepository.connectSelected()) {
+                            Log.w(TAG, "No selected DNS server found")
                             updateTileUnavailable()
-                            // Open app to select DNS
                             openAppAndCollapse()
                         }
                     }
@@ -228,20 +201,6 @@ class DnsTileService : TileService() {
     @Suppress("DEPRECATION")
     private fun startActivityAndCollapseLegacy(intent: Intent) {
         startActivityAndCollapse(intent)
-    }
-
-    /**
-     * Helper method to get DNS server by ID
-     */
-    private suspend fun getDnsServerById(id: String): DnsServer? {
-        // Try predefined servers first
-        val predefinedServer = dnsRepository.getPreDefinedServers().find { it.id == id }
-        if (predefinedServer != null) {
-            return predefinedServer
-        }
-
-        // Try custom servers
-        return dnsRepository.getCustomServers().find { it.id == id }
     }
 
     override fun onDestroy() {

@@ -54,6 +54,22 @@ class VpnRecoveryStoreTest {
         assertNull(VpnRecoveryStore(preferences).load())
     }
 
+    @Test fun `external stop rotates the generation without leaving connection recovery`() {
+        store.save(config)
+        val beforeStop = store.startGeneration()
+        assertTrue(store.clear(invalidateQueuedStarts = true))
+
+        val recreated = VpnRecoveryStore(preferences)
+        val afterStop = recreated.startGeneration()
+        assertNotEquals(beforeStop, afterStop)
+        assertNull(recreated.load())
+        assertTrue(recreated.save(config))
+        assertEquals(afterStop, recreated.startGeneration())
+        assertTrue(recreated.clear())
+        assertNull(recreated.load())
+        assertEquals(afterStop, VpnRecoveryStore(preferences).startGeneration())
+    }
+
     @Test fun `missing or unsupported schema fails closed`() {
         assertNull(store.load())
         store.save(config)
