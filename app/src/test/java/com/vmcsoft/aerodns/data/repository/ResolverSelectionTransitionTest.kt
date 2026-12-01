@@ -80,6 +80,7 @@ class ResolverSelectionTransitionTest {
     private var recoveryConfig: DnsConnectionConfig? = null
     private var action: String? = null
     private var acknowledgeStop = true
+    private var stopPersistenceError: String? = null
     private var acknowledgeStart = true
     private val startedResolvers = mutableListOf<String>()
     private var viewModel: DashboardViewModel? = null
@@ -369,6 +370,20 @@ class ResolverSelectionTransitionTest {
         assertEquals(listOf(original.id, replacement.id), startedResolvers)
     }
 
+    @Test fun `a Stop with a persistence error leaves the VPN off and the dashboard shows the error`() = runTest {
+        val (repository, dashboard) = startDashboard()
+        repository.connect(original)
+        val message = "VPN stopped. Could not clear its saved state."
+        stopPersistenceError = message
+
+        dashboard.onConnectToggle()
+        runCurrent()
+
+        assertEquals(null, active)
+        assertEquals(ConnectionState.Error(message), repository.connectionState.value)
+        assertEquals(ConnectionState.Error(message), dashboard.connectionState.value)
+    }
+
     private fun saveAndConnectReplacement(dashboard: DashboardViewModel) {
         coEvery { saveCustomDns(any(), any(), any(), any(), any(), any(), any()) } returns Result.success(replacement)
         dashboard.onSaveAndConnectCustomDns(
@@ -409,7 +424,7 @@ class ResolverSelectionTransitionTest {
                 }
             }
             DnsVpnService.ACTION_DISCONNECT -> if (acknowledgeStop) {
-                check(events.tryEmit(DnsVpnServiceEvent.Stopped(active)))
+                check(events.tryEmit(DnsVpnServiceEvent.Stopped(active, persistenceError = stopPersistenceError)))
                 active = null
             }
         }

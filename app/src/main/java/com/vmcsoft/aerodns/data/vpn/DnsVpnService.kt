@@ -319,9 +319,11 @@ class DnsVpnService : VpnService() {
         externalStop: Boolean = false
     ) {
         val stoppedConfig = currentDnsConfig
+        var persistenceError: String? = null
         try {
             if (clearRecovery && !recoveryStore.clear(invalidateQueuedStarts = externalStop)) {
                 Log.e(TAG, "Could not persist cleared VPN recovery state")
+                persistenceError = "VPN stopped. Could not clear its saved state."
             }
         } finally {
             try {
@@ -342,7 +344,9 @@ class DnsVpnService : VpnService() {
                 // A newer start may already be queued in ActivityManager, before
                 // onStartCommand receives it. Never destroy that pending connection.
                 if (stopService) stopSelfResult(lastStartId)
-                if (emitEvent) DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Stopped(stoppedConfig, externalStop))
+                if (emitEvent) {
+                    DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Stopped(stoppedConfig, externalStop, persistenceError))
+                }
             }
         }
     }

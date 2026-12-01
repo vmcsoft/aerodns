@@ -1,11 +1,14 @@
 package com.vmcsoft.aerodns
 
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.VpnService
 import android.os.Build
 import android.os.Parcel
 import android.os.Process
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vmcsoft.aerodns.data.vpn.DnsVpnService
 import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvent
@@ -13,8 +16,10 @@ import com.vmcsoft.aerodns.data.vpn.DnsVpnServiceEvents
 import com.vmcsoft.aerodns.data.vpn.VpnRecoveryStore
 import com.vmcsoft.aerodns.domain.model.DnsConnectionConfig
 import com.vmcsoft.aerodns.domain.model.DnsProtocol
+import com.vmcsoft.aerodns.validation.ValidationComponentFactory
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -29,7 +34,7 @@ import org.junit.runner.RunWith
 
 /**
  * On an owned emulator with VPN consent granted, run each method in a separate
- * instrumentation invocation with `-e vpnStartRetry true`. Run seedRequests first
+ * instrumentation invocation with `-e vpnStartRetry true`. Run either seed method
  * and verify the validation app process has exited before running replayRequests.
  */
 @RunWith(AndroidJUnit4::class)
@@ -45,16 +50,67 @@ class VpnStartRetryDeviceTest {
         assertTrue(Build.FINGERPRINT.contains("generic") || Build.HARDWARE == "ranchu")
         assertTrue(context.packageName.endsWith(".validation"))
         assertNull("Prepare VPN consent first", VpnService.prepare(context))
-        assertNull("Start from a stopped VPN", recovery.load())
     }
 
     @Test
     fun seedRequests() = runBlocking {
+        assertNull("Start from a stopped VPN", recovery.load())
         val beforeStop = DnsVpnService.connectionIntent(context, config("before-stop"))
         stop()
         val afterStop = DnsVpnService.connectionIntent(context, config("after-stop"))
         assertNull(recovery.load())
+        writeRequests(beforeStop, afterStop)
+    }
 
+    @Test
+    @SdkSuppress(minSdkVersion = 28)
+    fun seedRequestsWithFailedStopWrite() = runBlocking {
+        assertNull("Start from a stopped VPN", recovery.load())
+        val running = config("active-at-stop")
+        val previous = DnsVpnServiceEvents.events.replayCache.lastOrNull()
+        start(DnsVpnService.connectionIntent(context, running))
+        withTimeout(5_000) {
+            DnsVpnServiceEvents.events.first { it !== previous && it is DnsVpnServiceEvent.Established }
+        }
+        assertEquals(running, recovery.load())
+        val beforeStop = DnsVpnService.connectionIntent(context, config("before-stop"))
+        val failed = failNextRecoveryCommit()
+        stop()
+        assertTrue("Stop must encounter the injected write failure", failed.get())
+        val afterStop = DnsVpnService.connectionIntent(context, config("after-stop"))
+        writeRequests(beforeStop, afterStop)
+    }
+
+    private fun failNextRecoveryCommit(): AtomicBoolean {
+        val failed = AtomicBoolean()
+        val preferences = context.getSharedPreferences("vpn_recovery", Context.MODE_PRIVATE)
+        val failingPreferences = object : SharedPreferences by preferences {
+            override fun edit(): SharedPreferences.Editor {
+                val editor = preferences.edit()
+                return object : SharedPreferences.Editor by editor {
+                    override fun clear(): SharedPreferences.Editor = apply { editor.clear() }
+
+                    override fun commit(): Boolean {
+                        // The failed write leaves the previous record on disk. The next
+                        // write uses normal SharedPreferences and survives a real restart.
+                        if (failed.compareAndSet(false, true)) return false
+                        return editor.commit()
+                    }
+                }
+            }
+        }
+        instrumentation.runOnMainSync {
+            val service = requireNotNull(ValidationComponentFactory.vpn.get())
+            // Install the failed-write fixture into this framework-created debug service.
+            DnsVpnService::class.java.getDeclaredField("recoveryStore\$delegate").apply {
+                isAccessible = true
+                set(service, lazyOf(VpnRecoveryStore(failingPreferences)))
+            }
+        }
+        return failed
+    }
+
+    private fun writeRequests(beforeStop: Intent, afterStop: Intent) {
         // Keep the actual command extras across process death. Neither start is delivered here.
         DataOutputStream(requests.outputStream()).use { output ->
             output.writeInt(Process.myPid())

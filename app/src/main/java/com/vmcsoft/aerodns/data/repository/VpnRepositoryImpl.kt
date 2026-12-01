@@ -34,6 +34,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -159,12 +160,13 @@ class VpnRepositoryImpl internal constructor(
                         userOperation.incrementAndGet()
                         pendingConnectionRequest = null
                     }
-                    if (_connectionState.value is ConnectionState.Error) return
+                    if (_connectionState.value is ConnectionState.Error && event.persistenceError == null) return
                     if (reconnectOperation == null || event.externalStop) {
                         lastConnectedServer = null
                     }
                     lastConnectedConfig = null
-                    _connectionState.value = ConnectionState.Disconnected
+                    _connectionState.value = event.persistenceError?.let { ConnectionState.Error(it) }
+                        ?: ConnectionState.Disconnected
                 }
             }
         }
@@ -442,7 +444,8 @@ class VpnRepositoryImpl internal constructor(
             val previousEvent = DnsVpnServiceEvents.events.replayCache.lastOrNull()
             context.startService(intent)
 
-            if (awaitDisconnectResult(configToStop, previousEvent) == null) {
+            val stopped = awaitDisconnectResult(configToStop, previousEvent)
+            if (stopped == null) {
                 _connectionState.value = previousState
                 DnsVpnServiceEvents.events.replayCache.lastOrNull()?.let(::handleServiceEvent)
                 return false
@@ -451,7 +454,9 @@ class VpnRepositoryImpl internal constructor(
                 lastConnectedServer = null
             }
             lastConnectedConfig = null
-            _connectionState.value = ConnectionState.Disconnected
+            _connectionState.value = stopped.persistenceError?.let { ConnectionState.Error(it) }
+                ?: ConnectionState.Disconnected
+            if (stopped.persistenceError != null) return false
 
             Log.d(TAG, "Disconnected")
             return true
@@ -525,10 +530,12 @@ class VpnRepositoryImpl internal constructor(
         }
     }
 
-    private suspend fun awaitDisconnectResult(config: DnsConnectionConfig?, previous: DnsVpnServiceEvent?): DnsVpnServiceEvent? {
+    private suspend fun awaitDisconnectResult(
+        config: DnsConnectionConfig?, previous: DnsVpnServiceEvent?
+    ): DnsVpnServiceEvent.Stopped? {
         return withTimeoutOrNull(DISCONNECT_TIMEOUT_MS) {
-            DnsVpnServiceEvents.events.first { event ->
-                event !== previous && event is DnsVpnServiceEvent.Stopped &&
+            DnsVpnServiceEvents.events.filterIsInstance<DnsVpnServiceEvent.Stopped>().first { event ->
+                event !== previous &&
                     (config == null || event.config?.connectionRequestId == config.connectionRequestId)
             }
         }
