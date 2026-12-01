@@ -2,6 +2,12 @@
 
 Notable changes to AeroDNS are recorded here.
 
+## 1.5.5 — Release candidate
+
+- Apply the latest resolver choice when connecting or reconnecting the VPN.
+- Wait for pending resolver saves before starting a connection.
+- Improve Stop and restart reliability when saving VPN state fails.
+
 ## 1.5.4 — Release candidate
 
 - Refresh the dashboard with a title-free layout and borderless cards and DNS rows.
