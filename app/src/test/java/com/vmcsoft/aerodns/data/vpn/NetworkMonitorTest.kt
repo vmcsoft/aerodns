@@ -8,6 +8,7 @@ import android.net.NetworkRequest
 import android.util.Log
 import io.mockk.*
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.*
@@ -33,6 +34,7 @@ class NetworkMonitorTest {
         every { anyConstructed<NetworkRequest.Builder>().addCapability(any()) } answers { self as NetworkRequest.Builder }
         every { anyConstructed<NetworkRequest.Builder>().build() } returns mockk()
         every { manager.registerNetworkCallback(any<NetworkRequest>(), capture(callback)) } just Runs
+        every { manager.allNetworks } returns emptyArray()
     }
     @After fun cleanup() {
         unmockkConstructor(NetworkRequest.Builder::class)
@@ -90,6 +92,59 @@ class NetworkMonitorTest {
         runCurrent()
         assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(wifi)),
             NetworkState.Lost, NetworkState.Available(setOf(wifi))), states)
+    }
+
+    @Test fun `registration of several existing networks is a baseline and later changes are real`() = runTest {
+        val validated = mockk<NetworkCapabilities> { every { hasCapability(any()) } returns true }
+        every { manager.allNetworks } returns arrayOf(mobile, wifi)
+        every { manager.getNetworkCapabilities(any()) } returns validated
+        val states = observe()
+        callback.captured.onAvailable(mobile)
+        callback.captured.onAvailable(wifi)
+        callback.captured.onLost(mobile)
+        callback.captured.onAvailable(mobile)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
+            NetworkState.Available(setOf(mobile, wifi), initial = true), NetworkState.Available(setOf(wifi)),
+            NetworkState.Available(setOf(wifi, mobile))), states)
+    }
+
+    private fun validated() = mockk<NetworkCapabilities> { every { hasCapability(any()) } returns true }
+
+    @Test fun `a network lost before registration is a real arrival when it returns`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        // Wi-Fi left between the snapshots, so its loss is never delivered.
+        every { manager.allNetworks } returnsMany listOf(arrayOf(mobile, wifi), arrayOf(mobile))
+        every { manager.registerNetworkCallback(any<NetworkRequest>(), capture(callback)) } answers {
+            secondArg<ConnectivityManager.NetworkCallback>().onAvailable(mobile)
+        }
+        val states = observe()
+        callback.captured.onAvailable(wifi)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
+            NetworkState.Available(setOf(mobile, wifi))), states)
+    }
+
+    @Test fun `a network first seen after registration began is a real arrival`() = runTest {
+        every { manager.getNetworkCapabilities(any()) } returns validated()
+        every { manager.allNetworks } returnsMany listOf(arrayOf(mobile), arrayOf(mobile, wifi))
+        val states = observe()
+        callback.captured.onAvailable(mobile)
+        callback.captured.onAvailable(wifi)
+        runCurrent()
+        assertEquals(listOf(NetworkState.Lost, NetworkState.Available(setOf(mobile), initial = true),
+            NetworkState.Available(setOf(mobile, wifi))), states)
+    }
+
+    @Test fun `a failed snapshot after registration unregisters its callback`() = runTest {
+        var snapshots = 0
+        every { manager.allNetworks } answers {
+            if (snapshots++ == 0) emptyArray<Network>() else throw SecurityException("snapshot refused")
+        }
+        val failure = async { runCatching { NetworkMonitor(context).networkState.collect() }.exceptionOrNull() }
+        runCurrent()
+        assertTrue(failure.await() is SecurityException)
+        verify(exactly = 1) { manager.unregisterNetworkCallback(callback.captured) }
     }
 
     @Test fun `initial VPN default is not synthetic physical availability`() = runTest {

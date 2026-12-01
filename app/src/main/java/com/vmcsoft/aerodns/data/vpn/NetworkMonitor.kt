@@ -15,7 +15,11 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 sealed class NetworkState {
-    data class Available(val networks: Set<Network>) : NetworkState()
+    /**
+     * [initial] marks registration deliveries for networks already validated when observation
+     * began. They are a baseline for later changes, not a physical-network handover.
+     */
+    data class Available(val networks: Set<Network>, val initial: Boolean = false) : NetworkState()
     object Lost : NetworkState()
 }
 
@@ -35,13 +39,23 @@ class NetworkMonitor @Inject constructor(
         // Capability notifications (including those immediately following onAvailable)
         // do not imply another physical-network arrival.
         val networks = linkedSetOf<Network>()
-        fun publish() {
-            trySend(if (networks.isEmpty()) NetworkState.Lost else NetworkState.Available(networks.toSet()))
+        // Registration replays every already-matching network, possibly several, as
+        // onAvailable. Those deliveries form the baseline; the first other membership
+        // change ends it, so a later return of a baseline network is still a change.
+        val registrationBaseline = validatedPhysicalNetworks().toMutableSet()
+        // Callbacks arrive on the connectivity thread; reconciliation runs on the collector.
+        val lock = Any()
+        fun publish(initial: Boolean) {
+            if (!initial) registrationBaseline.clear()
+            trySend(if (networks.isEmpty()) NetworkState.Lost else NetworkState.Available(networks.toSet(), initial))
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 Log.d(TAG, "Physical network available: $network")
-                if (networks.add(network)) publish()
+                synchronized(lock) {
+                    val initial = registrationBaseline.remove(network)
+                    if (networks.add(network)) publish(initial)
+                }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -51,7 +65,9 @@ class NetworkMonitor @Inject constructor(
 
             override fun onLost(network: Network) {
                 Log.d(TAG, "Physical network lost: $network")
-                if (networks.remove(network)) publish()
+                synchronized(lock) {
+                    if (networks.remove(network)) publish(initial = false)
+                }
             }
         }
 
@@ -61,16 +77,34 @@ class NetworkMonitor @Inject constructor(
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
-        publish()
+        publish(initial = true)
         // Registration delivers onAvailable for existing matching networks too.
         // Do not seed from activeNetwork: it may be the VPN itself.
         connectivityManager.registerNetworkCallback(networkRequest, callback)
-
-        awaitClose {
+        try {
+            // A network lost before registration is never delivered, so its later return
+            // would otherwise look like a baseline replay. Only networks matching both
+            // before and after registration form the baseline; one first seen in the
+            // second snapshot arrived after observation began and is a real change.
+            synchronized(lock) {
+                registrationBaseline.retainAll(validatedPhysicalNetworks().toSet())
+            }
+            awaitClose()
+        } finally {
             Log.d(TAG, "Unregistering network callback")
             connectivityManager.unregisterNetworkCallback(callback)
         }
     }.distinctUntilChanged()
+
+    /** Networks currently matching the callback request. */
+    @Suppress("DEPRECATION")
+    private fun validatedPhysicalNetworks(): List<Network> = connectivityManager.allNetworks.filter { network ->
+        val capabilities = connectivityManager.getNetworkCapabilities(network)
+        capabilities != null &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
 
     @Suppress("DEPRECATION")
     fun isNetworkAvailable(): Boolean = connectivityManager.allNetworks.any { network ->

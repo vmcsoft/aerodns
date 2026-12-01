@@ -46,10 +46,12 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun getSelectedResolver(): Pair<DnsServer, DnsProtocol>? {
         val (id, protocol) = preferencesDataStore.getSelectedResolverPreferences()
         if (id == null) return null
-        val server = dnsRepository.getPreDefinedServers().find { it.id == id }
-            ?: dnsRepository.getCustomServers().find { it.id == id }
-        return server?.let { it to protocol }
+        return getStoredResolver(id)?.let { it to protocol }
     }
+
+    override suspend fun getStoredResolver(id: String): DnsServer? =
+        dnsRepository.getPreDefinedServers().find { it.id == id }
+            ?: dnsRepository.getCustomServers().find { it.id == id }
 
     override suspend fun isExperimentalPacketLoopEnabled(): Boolean {
         return preferencesDataStore.isExperimentalPacketLoopEnabled()
