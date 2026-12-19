@@ -210,14 +210,14 @@ class DashboardSpeedTestTest {
                 if (startIfDisconnected || connectionState.value is ConnectionState.Connected) connect(server)
             }
         }
-        override suspend fun saveAndConnectResolver(
+        override suspend fun saveResolverForConnection(
             protocol: DnsProtocol,
             save: suspend () -> DnsServer?,
             onSelectionSaved: (DnsServer, DnsProtocol) -> Unit
-        ) {
-            val server = save() ?: return
+        ): (() -> Unit)? {
+            val server = save() ?: return null
             onSelectionSaved(server, protocol)
-            connect(server)
+            return { vm.viewModelScope.launch { connect(server) } }
         }
         override suspend fun connect(server: DnsServer) {
             invalidateSpeedTestRestoration(); calls += "connect:${server.id}"

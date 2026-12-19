@@ -82,6 +82,7 @@ class DashboardViewModel @Inject constructor(
     private val _experimentalPacketLoopEnabled = MutableStateFlow(false)
     val experimentalPacketLoopEnabled: StateFlow<Boolean> = _experimentalPacketLoopEnabled.asStateFlow()
 
+    private var customSaveJob: Job? = null
     private var speedTestJob: Job? = null
     private var speedTestGeneration = 0L
     private var speedTestPause: com.vmcsoft.aerodns.domain.repository.SpeedTestPause? = null
@@ -326,11 +327,14 @@ class DashboardViewModel @Inject constructor(
         dohUrl: String?,
         protocol: DnsProtocol,
         customBootstrapIp: String?,
-        allowUntrustedCertificates: Boolean
+        allowUntrustedCertificates: Boolean,
+        withVpnPermission: (() -> Unit) -> Unit
     ) {
+        // A second tap while persistence is suspended must not create another profile.
+        if (customSaveJob?.isActive == true) return
         val serverToEdit = _serverToEdit.value
-        viewModelScope.launch {
-            vpnRepository.saveAndConnectResolver(protocol, save = {
+        customSaveJob = viewModelScope.launch {
+            val activate = vpnRepository.saveResolverForConnection(protocol, save = {
                 val result = if (serverToEdit != null) {
                     updateCustomDnsUseCase(
                         serverToEdit.id, name, primary, secondary, dohUrl, protocol,
@@ -355,6 +359,7 @@ class DashboardViewModel @Inject constructor(
                 _selectedServer.value = savedServer
                 _selectedProtocol.value = resolvedProtocol
             }
+            if (activate != null) withVpnPermission(activate)
         }
     }
 

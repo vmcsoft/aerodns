@@ -23,7 +23,7 @@ def main():
     parser.add_argument('--adb', default='adb')
     parser.add_argument('--serial', required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--scenario', choices=['dashboard', 'speed-test', 'tile', 'all'], default='all')
+    parser.add_argument('--scenario', choices=['dashboard', 'speed-test', 'tile', 'custom', 'all'], default='all')
     args = parser.parse_args()
     if not args.serial.startswith('emulator-'):
         parser.error('Only an explicitly selected owned emulator is supported')
@@ -108,6 +108,22 @@ def main():
     def launch():
         adb('shell', 'am', 'start', '-n', ACTIVITY)
 
+    def save_custom(name):
+        click('text', 'Change DNS')
+        click('text', 'Add Custom DNS')
+        for label, value in [('Name (Optional)', name), ('Primary DNS *', '8.8.8.8')]:
+            click('text', label)
+            adb('shell', 'input', 'text', value)
+            adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')  # Hide the soft keyboard.
+        click('text', 'Save & Connect')
+
+    def saved_once(name):
+        # Count the unique generated name in the isolated app's JSON, not the
+        # number of visible rows in the lazy chooser. Never log preference bytes.
+        data = subprocess.check_output(prefix + ['exec-out', 'run-as', PACKAGE, 'cat',
+            'files/datastore/aerodns_preferences.preferences_pb'], timeout=10)
+        assert data.count(('"name":"' + name + '"').encode()) == 1, 'Expected one saved profile'
+
     def reset_consent():
         disconnect()
         adb('shell', 'am', 'force-stop', PACKAGE)
@@ -190,6 +206,44 @@ def main():
             adb('shell', 'cmd', 'statusbar', 'click-tile', TILE)
             off()
             record('prepared cold tile connects and disconnects with dashboard backgrounded')
+        if args.scenario in ('custom', 'all'):
+            reset_consent()
+            launch()
+            consent(False)
+            name = 'Consent' + str(time.time_ns())[-9:]
+            save_custom(name)
+            consent(False)
+            off()
+            assert nodes('text', name), 'Denied profile was not selected'
+            saved_once(name)
+            record('custom Save & Connect asks again; denial leaves one selected profile and VPN off')
+            click('content-desc', 'Connect/Disconnect')
+            consent(True)
+            healthy()
+            assert status() == f'Connected · {name} · Standard'
+            saved_once(name)
+            click('content-desc', 'Connect/Disconnect')
+            off()
+            record('dashboard retry connects the saved custom profile without saving again')
+            reset_consent()
+            launch()
+            consent(False)
+            approved = name + 'A'
+            save_custom(approved)
+            consent(True)
+            healthy()
+            assert status() == f'Connected · {approved} · Standard'
+            saved_once(approved)
+            click('content-desc', 'Connect/Disconnect')
+            off()
+            record('consent granted from the custom editor activates that profile once')
+            prepared = name + 'B'
+            save_custom(prepared)
+            healthy()  # No consent click: a redundant prompt must fail this check.
+            assert status() == f'Connected · {prepared} · Standard'
+            saved_once(prepared)
+            saved_once(name)
+            record('prepared Save & Connect activates the new custom profile directly')
         evidence['passed'] = True
     except Exception as error:
         evidence.update(passed=False, error=str(error))
