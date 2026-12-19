@@ -20,6 +20,8 @@ internal class VpnRecoveryStore(private val preferences: SharedPreferences) {
 
     private fun savedGeneration(): String? = preferences.getString(STOP_GENERATION_KEY, null)
 
+    fun hasRecord(): Boolean = preferences.all.keys.any { it != STOP_GENERATION_KEY }
+
     fun load(): DnsConnectionConfig? = try {
         if (preferences.getInt("schema", 0) != 1) null else DnsConnectionConfig(
             serverId = requireNotNull(preferences.getString("serverId", null)),

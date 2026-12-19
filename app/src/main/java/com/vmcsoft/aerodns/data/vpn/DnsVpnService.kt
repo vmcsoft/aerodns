@@ -42,6 +42,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import java.io.Serializable
@@ -52,6 +54,15 @@ class DnsVpnService : VpnService() {
     // The dashboard and tile share this singleton; Lazy keeps ordinary starts from creating it.
     @Inject
     lateinit var vpnRepository: dagger.Lazy<VpnRepository>
+
+    @Inject
+    lateinit var alwaysOnRecovery: dagger.Lazy<AlwaysOnRecovery>
+
+    // Owned by the main thread. A new command, Stop or revoke retires delayed work.
+    private var recoveryJob: Job? = null
+    private var pendingRetryId: String? = null
+    private val recovering: Boolean get() = recoveryJob?.isActive == true
+    private var retryAvailable = false
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var isRunning = false
@@ -138,11 +149,12 @@ class DnsVpnService : VpnService() {
                     if (token != null && token != recoveryStore.startGeneration()) {
                         // An external Stop overtook this start in Android's command queue.
                         // Finish this idle foreground start without touching newer recovery or VPN state.
-                        if (!isRunning && stopSelfResult(startId)) {
+                        if (!isRunning && !recovering && stopSelfResult(startId)) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             isForegroundStarted = false
                         }
                     } else {
+                        recoveryJob?.cancel()
                         val config = intent.serializableExtra<DnsConnectionConfig>(EXTRA_DNS_CONFIG)
                             ?: resolveLegacyDnsConfig(intent)
                         if (config == null) abortConnectStartup(null, "No DNS config provided")
@@ -156,7 +168,8 @@ class DnsVpnService : VpnService() {
                             updateForegroundNotification(config)
                             DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Established(config, currentHealth, controlPolicy))
                         }
-                    } else if (requestId == null || currentDnsConfig?.connectionRequestId == requestId || !isRunning) {
+                    } else if (requestId == null || currentDnsConfig?.connectionRequestId == requestId ||
+                        (!isRunning && (!recovering || pendingRetryId == requestId))) {
                         // Repository stops carry a recovery policy or a cleanup request ID.
                         // An unqualified stop comes from the notification action.
                         stopVpn(
@@ -165,27 +178,87 @@ class DnsVpnService : VpnService() {
                         )
                     } else currentDnsConfig?.let(::updateForegroundNotification)
                 }
-                null, SERVICE_INTERFACE -> {
-                    val restored = if (currentDnsConfig == null) recoveryStore.load()?.copy(
-                        connectionRequestId = "restored-${System.nanoTime()}"
-                    ) else null
-                    val config = currentDnsConfig ?: restored
-                    if (config == null) stopVpn() else startVpn(config)
-                    if (restored != null && isRunning && currentDnsConfig == restored) observeRestoredConnection()
-                }
+                null, SERVICE_INTERFACE -> handleSystemStart(intent)
                 else -> {
                     // An unknown command must not restore an inactive connection.
                     val active = currentDnsConfig
                     if (isRunning && active != null) {
                         updateForegroundNotification(active)
-                    } else stopVpn()
+                    } else if (!recovering) stopVpn()
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle VPN start", e)
             abortConnectStartup(currentDnsConfig, e.message ?: "Failed to start VPN")
         }
-        return if (isRunning) START_STICKY else START_NOT_STICKY
+        return if (isRunning || recovering) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun handleSystemStart(intent: Intent?) {
+        currentDnsConfig?.let { startVpn(it); return }
+        if (recovering) return // Coalesce duplicate starts.
+        if (prepare(this) != null) {
+            stopVpn(externalStop = true)
+            return
+        }
+        // Android targets our package for Always-on. Our companion uses an explicit
+        // component without a package; sticky restarts have no action. Neither may
+        // infer a new connection from a selection after Stop. On Android 16 the
+        // public isAlwaysOn getter is false until establish() succeeds.
+        val systemStart = intent?.action == SERVICE_INTERFACE && intent.`package` == packageName
+        val saved = recoveryStore.load()
+        when {
+            // A valid existing record is independent of the non-SDK policy hints on
+            // Android 7–9. An unreadable legacy setting must not retire that record.
+            saved != null -> restoreVpn(saved, requireAlwaysOn = systemStart && Build.VERSION.SDK_INT >= 29)
+            !systemStart -> stopVpn()
+            recoveryStore.hasRecord() -> abortConnectStartup(null, "Invalid VPN recovery record")
+            else -> recoverAlwaysOn()
+        }
+    }
+
+    private fun restoreVpn(saved: DnsConnectionConfig, requireAlwaysOn: Boolean) {
+        val restored = saved.copy(connectionRequestId = "restored-${System.nanoTime()}")
+        startVpn(restored, requireAlwaysOn = requireAlwaysOn)
+        if (isRunning && currentDnsConfig == restored) observeRestoredConnection()
+    }
+
+    private fun recoverAlwaysOn(retry: DnsConnectionConfig? = null) {
+        pendingRetryId = retry?.connectionRequestId
+        recoveryJob = serviceScope.launch(Dispatchers.Main) {
+            try {
+                val selected = if (retry == null) {
+                    withTimeout(4_000) { alwaysOnRecovery.get().selectedConfig() }
+                } else {
+                    delay(1_000)
+                    // Retry the exact active intent, never a possibly different next selection.
+                    if (recoveryStore.load() != retry) {
+                        stopVpn(clearRecovery = false)
+                        return@launch
+                    }
+                    retry
+                }
+                ensureActive()
+                refreshControlPolicy()
+                when {
+                    prepare(this@DnsVpnService) != null -> stopVpn(externalStop = true)
+                    selected == null -> abortConnectStartup(null, "Always-on VPN needs a valid saved DNS profile")
+                    retry == null -> restoreVpn(selected, requireAlwaysOn = true)
+                    else -> {
+                        startVpn(selected, allowRetry = false, requireAlwaysOn = true)
+                        if (isRunning) observeRestoredConnection()
+                    }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                ensureActive()
+                abortConnectStartup(null, "Timed out reading Always-on DNS settings")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(TAG, "Always-on recovery failed", error)
+                abortConnectStartup(null, "Could not recover Always-on DNS")
+            }
+        }
     }
 
     /**
@@ -228,7 +301,34 @@ class DnsVpnService : VpnService() {
         DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Failed(dnsConfig, message))
     }
 
-    private fun startVpn(dnsConfig: DnsConnectionConfig) {
+    // Only a validated, durably saved request can retry. Retire the record on
+    // terminal failure so the next system start honors a newer saved selection.
+    private fun connectionFailed(
+        config: DnsConnectionConfig, message: String, managed: Boolean = controlPolicy.alwaysOn
+    ) {
+        if (!managed || !retryAvailable || recoveryStore.load() != config) {
+            abortConnectStartup(config, message)
+            return
+        }
+        retryAvailable = false
+        val established = isRunning
+        releaseInterface()
+        currentDnsConfig = null
+        notificationUpdates.cancel()
+        try {
+            promoteForegroundConnecting(config.displayName)
+        } catch (error: RuntimeException) {
+            Log.e(TAG, "Could not promote VPN retry", error)
+            abortConnectStartup(config, message)
+            return
+        }
+        if (established) DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Failed(config, message))
+        recoverAlwaysOn(config)
+    }
+
+    private fun startVpn(
+        dnsConfig: DnsConnectionConfig, allowRetry: Boolean = true, requireAlwaysOn: Boolean = false
+    ) {
         if (isRunning && currentDnsConfig == dnsConfig) {
             updateForegroundNotification(dnsConfig)
             DnsVpnServiceEvents.emit(DnsVpnServiceEvent.Established(dnsConfig, currentHealth, controlPolicy))
@@ -236,9 +336,12 @@ class DnsVpnService : VpnService() {
         }
 
         var retiredInterface: ParcelFileDescriptor? = null
+        var persisted = false
         try {
+            retryAvailable = allowRetry
             validateRecoveryConfig(dnsConfig)
             check(recoveryStore.save(dnsConfig)) { "Could not save VPN recovery state" }
+            persisted = true
             // A new configuration must really replace the interface; never acknowledge
             // the new provider while continuing to forward through the old one.
             // Keep the old descriptor alive until establish() completes the handover.
@@ -285,10 +388,16 @@ class DnsVpnService : VpnService() {
 
             if (vpnInterface == null) {
                 Log.e(TAG, "Failed to establish VPN interface")
-                abortConnectStartup(dnsConfig, "Failed to establish VPN interface")
+                connectionFailed(dnsConfig, "Failed to establish VPN interface", requireAlwaysOn || controlPolicy.alwaysOn)
                 return
             }
 
+            // Recheck ownership before publishing success or starting any DNS work.
+            refreshControlPolicy()
+            if (requireAlwaysOn && !controlPolicy.alwaysOn) {
+                stopVpn(externalStop = true)
+                return
+            }
             isRunning = true
             // Keep a started record independent of Android's binding to this VPN.
             // Already foreground here, so the same-process companion may run normally.
@@ -303,7 +412,12 @@ class DnsVpnService : VpnService() {
 
         } catch (e: Exception) {
             Log.e(TAG, "Error starting VPN", e)
-            abortConnectStartup(dnsConfig, e.message ?: "Failed to start VPN")
+            val message = e.message ?: "Failed to start VPN"
+            if (!persisted || e is IllegalArgumentException || e is SecurityException) {
+                abortConnectStartup(dnsConfig, message)
+            } else {
+                connectionFailed(dnsConfig, message, requireAlwaysOn || controlPolicy.alwaysOn)
+            }
         } finally {
             try { retiredInterface?.close() }
             catch (e: java.io.IOException) { Log.w(TAG, "Failed to close retired VPN interface", e) }
@@ -342,6 +456,7 @@ class DnsVpnService : VpnService() {
         emitEvent: Boolean = true,
         externalStop: Boolean = false
     ) {
+        recoveryJob?.cancel()
         val stoppedConfig = currentDnsConfig
         var persistenceError: String? = null
         try {
@@ -424,7 +539,7 @@ class DnsVpnService : VpnService() {
     ) {
         serviceScope.launch(Dispatchers.Main.immediate) {
             // A cancelled/replaced loop cannot tear down the new connection.
-            if (vpnInterface === failedInterface && isRunning) abortConnectStartup(config, message)
+            if (vpnInterface === failedInterface && isRunning) connectionFailed(config, message)
         }
     }
 

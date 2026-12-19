@@ -278,6 +278,33 @@ survival or OEM behavior. Keep raw reports outside Git. Stop fixtures with Ctrl-
 delete their temporary certificates, remove owned reverse ports and shut down the
 disposable emulator after testing.
 
+## Always-on recovery without a connection record
+
+Use an owned disposable API 29+ emulator with the isolated debug APK and tests.
+This opt-in test **replaces the validation app's custom profiles and selection**.
+First verify a real Android start: choose a resolver and protocol, disconnect with
+Always-on off, leave the dashboard, then enable Always-on for the validation app
+in Android VPN settings. Do not enable lockdown. Confirm the selected resolver,
+protocol and successful DNS check in the notification without reopening AeroDNS.
+
+With Always-on still selected, use the [loopback HTTPS fixture](#always-on-and-notification-regressions)
+and run the following separately. The tests inject a failure into the live packet
+loop's failure handler and check the retry bound, exact settings, Stop, revocation
+a newer Connect, stale commands and a missing profile. They do not simulate an
+actual OEM process kill. On Android 7–9, restoration of an existing record must
+not depend on reading vendor-specific Always-on settings. Test that separately
+on affected firmware; this suite uses the public API on Android 10 and later.
+
+```bash
+adb -s YOUR_SERIAL reverse tcp:18443 tcp:18443
+adb -s YOUR_SERIAL shell am instrument -w -e responseTestPort 18443 -e ownedAlwaysOn true \
+  -e class com.vmcsoft.aerodns.AlwaysOnRecoveryDeviceTest \
+  com.vmcsoft.aerodns.validation.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Disable Always-on, disconnect, remove the reverse port and stop the fixture.
+Run `VpnLifecycleDeviceTest` with Always-on off to verify ordinary restarts and Stop.
+
 ## Always-on and notification regressions
 
 `NotificationBurstDeviceTest` rapidly replaces twenty resolver configurations, then
