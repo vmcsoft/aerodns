@@ -77,6 +77,56 @@ class VpnSpeedTestPauseTest {
         return repository
     }
 
+    @Test fun `speed test waits for a pending connect and restores the connection it paused`() = runTest {
+        active = null
+        val repository = VpnRepositoryImpl(context, monitor, capabilities, settings, backgroundScope)
+        val network = CompletableDeferred<NetworkIpStack>()
+        coEvery { capabilities.getActiveNetworkIpStack() } coAnswers { network.await() }
+        val connecting = launch { repository.connect(newer) }
+        runCurrent()
+        assertEquals(ConnectionState.Connecting, repository.connectionState.value)
+        val pausing = async { repository.pauseForSpeedTest() }
+        runCurrent()
+        assertFalse(pausing.isCompleted)
+        assertTrue(commands.isEmpty())
+
+        network.complete(NetworkIpStack.IPv4_ONLY)
+        connecting.join()
+        val token = pausing.await()
+        assertEquals(listOf(DnsVpnService.ACTION_CONNECT, DnsVpnService.ACTION_DISCONNECT), commands)
+        assertNull(active)
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
+        val paused = requireNotNull(pending)
+        assertEquals(newer.id, paused.serverId)
+
+        repository.restoreAfterSpeedTest(requireNotNull(token))
+        runCurrent()
+        assertEquals(listOf(DnsVpnService.ACTION_CONNECT, DnsVpnService.ACTION_DISCONNECT,
+            DnsVpnService.ACTION_CONNECT), commands)
+        assertEquals(paused.copy(connectionRequestId = ""), active?.copy(connectionRequestId = ""))
+        assertEquals(active, (repository.connectionState.value as ConnectionState.Connected).activeConfig)
+    }
+
+    @Test fun `a newer stop supersedes both a pending connect and the waiting speed test`() = runTest {
+        active = null
+        val repository = VpnRepositoryImpl(context, monitor, capabilities, settings, backgroundScope)
+        val network = CompletableDeferred<NetworkIpStack>()
+        coEvery { capabilities.getActiveNetworkIpStack() } coAnswers { network.await() }
+        val connecting = launch { repository.connect(newer) }
+        runCurrent()
+        val pausing = async { repository.pauseForSpeedTest() }
+        runCurrent()
+        val stopping = launch { repository.disconnect() }
+        runCurrent()
+        network.complete(NetworkIpStack.IPv4_ONLY)
+        connecting.join()
+        stopping.join()
+        assertNull(pausing.await())
+        assertEquals(listOf(DnsVpnService.ACTION_DISCONNECT), commands)
+        assertNull(active)
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
+    }
+
     @Test fun `a disconnect refused by newly enabled always-on keeps the acknowledged connection`() = runTest {
         val repository = repository()
         every { context.startService(any()) } answers {

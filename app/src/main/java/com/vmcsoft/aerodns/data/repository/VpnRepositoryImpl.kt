@@ -603,7 +603,9 @@ class VpnRepositoryImpl internal constructor(
     }
 
     override suspend fun pauseForSpeedTest(): SpeedTestPause? {
-        val operation = userOperation.incrementAndGet()
+        // Wait for an in-flight connect rather than superseding it. A newer user
+        // request while we wait still invalidates this pause and its restoration.
+        val operation = userOperation.get()
         val revision = restorationRevision.get()
         return withContext(repositoryScope.coroutineContext.minusKey(Job)) {
             operationMutex.withLock {
