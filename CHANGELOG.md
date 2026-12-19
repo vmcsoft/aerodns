@@ -4,6 +4,7 @@ Notable changes to AeroDNS are recorded here.
 
 ## Unreleased
 
+- Restore the saved DNS selection on Android Always-on startup when no active connection record exists. Retry a transient VPN failure once with the same resolver settings.
 - Let a pending VPN connection finish before Speed Test pauses it, so the selected resolver can be restored afterward.
 
 ## 1.5.5 — Release candidate

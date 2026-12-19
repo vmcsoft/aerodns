@@ -66,6 +66,15 @@ class PreferencesDataStore @Inject constructor(
         return preferences[SELECTED_DNS_ID] to preferences.selectedProtocol()
     }
 
+    // Background recovery must not turn an unknown or incomplete protocol into Standard DNS.
+    internal suspend fun alwaysOnSelection(): Pair<String, DnsProtocol>? {
+        val preferences = context.dataStore.data.first()
+        val id = preferences[SELECTED_DNS_ID]?.takeIf { it.isNotBlank() } ?: return null
+        val protocol = DnsProtocol.entries.firstOrNull { it.name == preferences[SELECTED_DNS_PROTOCOL] }
+            ?: return null
+        return id to protocol
+    }
+
     private fun Preferences.selectedProtocol(): DnsProtocol =
         this[SELECTED_DNS_PROTOCOL]?.let { protocolName ->
             runCatching { DnsProtocol.valueOf(protocolName) }.getOrNull()

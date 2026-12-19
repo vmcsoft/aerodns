@@ -64,6 +64,13 @@ affect behavior. See [Testing](docs/TESTING.md) for the validation scope.
 
 ## Always-on VPN
 
+Save a resolver and protocol before enabling Android Always-on VPN. If Android
+starts AeroDNS without a previous connection record, it tries that saved choice.
+If the profile is missing or unsupported, open AeroDNS and select a valid one;
+the app does not substitute a different provider or protocol. A transient
+failure can trigger one retry with the exact connection settings. If it fails
+again, the next Android Always-on start uses the saved selection.
+
 When Android Always-on VPN is selected, turn it off in Android VPN settings before
 disconnecting or running a speed test. You can still choose another DNS resolver.
 Leave **Block connections without VPN** off: AeroDNS routes DNS only, so this Android
