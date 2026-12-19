@@ -2,6 +2,10 @@
 
 Notable changes to AeroDNS are recorded here.
 
+## Unreleased
+
+- Let a pending VPN connection finish before Speed Test pauses it, so the selected resolver can be restored afterward.
+
 ## 1.5.5 — Release candidate
 
 - Apply the latest resolver choice when connecting or reconnecting the VPN.
