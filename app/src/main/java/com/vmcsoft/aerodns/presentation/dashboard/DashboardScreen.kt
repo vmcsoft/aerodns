@@ -51,6 +51,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +75,9 @@ import com.vmcsoft.aerodns.presentation.theme.MidnightSurface
 import com.vmcsoft.aerodns.presentation.theme.StatusDisconnected
 import com.vmcsoft.aerodns.presentation.theme.StrokeGray
 import com.vmcsoft.aerodns.presentation.theme.TextGray
+import kotlinx.coroutines.isActive
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 @Composable
 fun DashboardScreen(
@@ -94,6 +98,8 @@ fun DashboardScreen(
     val context = LocalContext.current
     // Keep this action only for the current screen instance. A recreated screen may
     // retain consent, but must not replay an old connection choice automatically.
+    val screenScope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var pendingVpnAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -243,7 +249,13 @@ fun DashboardScreen(
                             protocol,
                             customBootstrapIp,
                             allowUntrustedCertificates
-                        )
+                        ) { activate ->
+                            // Never launch consent from a stopped or replaced screen.
+                            // The saved selection remains available through Connect.
+                            if (screenScope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                withVpnPermission(activate)
+                            }
+                        }
                     },
                     serverToEdit = serverToEdit
                 )

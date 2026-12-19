@@ -54,10 +54,13 @@ class DashboardProfileEditTest {
         val preferences = mockk<PreferencesDataStore>(relaxed = true)
         coEvery { preferences.getSelectedDnsId() } returns previous.id
         coEvery { preferences.getSelectedDnsProtocol() } returns DnsProtocol.STANDARD
-        coEvery { vpn.saveAndConnectResolver(protocol, any(), any()) } coAnswers {
+        var activations = 0
+        coEvery { vpn.saveResolverForConnection(protocol, any(), any()) } coAnswers {
             val saved = requireNotNull(secondArg<suspend () -> DnsServer?>().invoke())
             assertEquals(expected, saved)
             thirdArg<(DnsServer, DnsProtocol) -> Unit>().invoke(saved, protocol)
+            val activate: () -> Unit = { activations++ }
+            activate
         }
         val dns = mockk<DnsRepository>(relaxed = true)
         coEvery { dns.getCustomServers() } returns listOf(profile)
@@ -81,10 +84,11 @@ class DashboardProfileEditTest {
                 protocol,
                 profile.customBootstrapIp.takeIf { protocol == DnsProtocol.DOH },
                 protocol == DnsProtocol.DOH && profile.allowUntrustedCertificates
-            )
+            ) { it() }
             advanceUntilIdle()
+            assertEquals(1, activations)
             coVerify(exactly = 1) { dns.updateCustomServer(expected) }
-            coVerify(exactly = 1) { vpn.saveAndConnectResolver(protocol, any(), any()) }
+            coVerify(exactly = 1) { vpn.saveResolverForConnection(protocol, any(), any()) }
             coVerify(exactly = 1) { preferences.getSelectedDnsId() }
             assertEquals(expected, viewModel.selectedServer.value)
             assertEquals(protocol, viewModel.selectedProtocol.value)

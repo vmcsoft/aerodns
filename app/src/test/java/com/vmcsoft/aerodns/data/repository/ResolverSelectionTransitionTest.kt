@@ -2,6 +2,7 @@ package com.vmcsoft.aerodns.data.repository
 
 import android.content.Context
 import android.content.Intent
+import android.net.VpnService
 import android.util.Log
 import androidx.lifecycle.viewModelScope
 import com.vmcsoft.aerodns.data.local.PreferencesDataStore
@@ -22,6 +23,7 @@ import com.vmcsoft.aerodns.domain.usecase.GetDnsListUseCase
 import com.vmcsoft.aerodns.domain.usecase.SaveCustomDnsUseCase
 import com.vmcsoft.aerodns.presentation.dashboard.DashboardViewModel
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
@@ -48,6 +50,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.io.Serializable
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -86,6 +89,8 @@ class ResolverSelectionTransitionTest {
     private var viewModel: DashboardViewModel? = null
 
     @Before fun setUp() {
+        mockkStatic(VpnService::class)
+        every { VpnService.prepare(context) } returns null
         mockkStatic(Log::class)
         every { Log.d(any(), any()) } returns 0
         every { Log.e(any(), any(), any()) } returns 0
@@ -127,6 +132,7 @@ class ResolverSelectionTransitionTest {
         unmockkConstructor(VpnRecoveryStore::class)
         unmockkConstructor(Intent::class)
         unmockkObject(DnsVpnServiceEvents)
+        unmockkStatic(VpnService::class)
         unmockkStatic(Log::class)
     }
 
@@ -282,7 +288,7 @@ class ResolverSelectionTransitionTest {
         val (repository, dashboard) = startDashboard()
         val finishSave = CompletableDeferred<Unit>()
         val saving = launch {
-            repository.saveAndConnectResolver(DnsProtocol.STANDARD, save = {
+            repository.saveResolverForConnection(DnsProtocol.STANDARD, save = {
                 finishSave.await()
                 original
             }) { _, _ -> error("A newer choice superseded this selection") }
@@ -296,6 +302,109 @@ class ResolverSelectionTransitionTest {
 
         assertReplacement(repository)
         assertEquals(listOf(replacement.id), startedResolvers)
+    }
+
+    @Test fun `prepared activation completes even when the submitting dashboard goes away`() = runTest {
+        val (repository, dashboard) = startDashboard()
+        repository.connect(original)
+        val finish = holdSelectionWrite(replacement, DnsProtocol.DOH)
+        saveAndConnectReplacement(dashboard) { error("A prepared connection needs no screen") }
+        runCurrent()
+        dashboard.viewModelScope.cancel()
+        finish.complete(Unit)
+        runCurrent()
+        assertReplacement(repository)
+        assertEquals(listOf(original.id, replacement.id), startedResolvers)
+    }
+
+    @Test fun `selection write failure does not request permission or activate`() = runTest {
+        val (repository, dashboard) = startDashboard()
+        every { VpnService.prepare(context) } returns mockk()
+        coEvery { settings.setSelectedResolver(replacement.id, DnsProtocol.DOH) } throws IOException("write failed")
+        saveAndConnectReplacement(dashboard) { error("Uncommitted selection must not prompt") }
+        runCurrent()
+        assertEquals(original.id, savedId)
+        assertEquals(emptyList<String>(), startedResolvers)
+        assertEquals(ConnectionState.Error("Could not save resolver selection"), repository.connectionState.value)
+    }
+
+    @Test fun `denied consent leaves one saved profile and dashboard retry uses its protocol`() = runTest {
+        every { VpnService.prepare(context) } returns mockk()
+        val (repository, dashboard) = startDashboard()
+        var prompts = 0
+        saveAndConnectReplacement(dashboard) { prompts++ } // Deny: discard the activation.
+        runCurrent()
+        assertEquals(1, prompts)
+        assertEquals(emptyList<String>(), startedResolvers)
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
+        assertEquals(replacement, dashboard.selectedServer.value)
+        assertEquals(replacement.id, savedId)
+        assertEquals(DnsProtocol.DOH, savedProtocol)
+
+        dashboard.onConnectToggle() // Retry after Android consent.
+        runCurrent()
+        assertReplacement(repository)
+        assertEquals(listOf(replacement.id), startedResolvers)
+        coVerify(exactly = 1) { saveCustomDns(any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun `repeat tap during a custom write only saves and prompts once`() = runTest {
+        every { VpnService.prepare(context) } returns mockk()
+        val (_, dashboard) = startDashboard()
+        val finish = holdSelectionWrite(replacement, DnsProtocol.DOH)
+        var prompts = 0
+        saveAndConnectReplacement(dashboard) { prompts++ }
+        runCurrent()
+        saveAndConnectReplacement(dashboard) { prompts++ }
+        finish.complete(Unit)
+        runCurrent()
+        assertEquals(1, prompts)
+        assertEquals(emptyList<String>(), startedResolvers)
+        coVerify(exactly = 1) { saveCustomDns(any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun `grant consumes saved activation once and never repeats the write`() = runTest {
+        every { VpnService.prepare(context) } returns mockk()
+        val (repository, dashboard) = startDashboard()
+        lateinit var grant: () -> Unit
+        saveAndConnectReplacement(dashboard) { grant = it }
+        runCurrent()
+        assertEquals(emptyList<String>(), startedResolvers)
+        grant()
+        grant()
+        runCurrent()
+        assertReplacement(repository)
+        assertEquals(listOf(replacement.id), startedResolvers)
+        coVerify(exactly = 1) { settings.setSelectedResolver(replacement.id, DnsProtocol.DOH) }
+    }
+
+    @Test fun `a newer disconnected choice invalidates an outstanding custom consent result`() = runTest {
+        every { VpnService.prepare(context) } returns mockk()
+        val (repository, dashboard) = startDashboard()
+        lateinit var grant: () -> Unit
+        saveAndConnectReplacement(dashboard) { grant = it }
+        runCurrent()
+        dashboard.onDnsServerSelected(original)
+        runCurrent()
+        grant()
+        runCurrent()
+        assertEquals(original.id, savedId)
+        assertEquals(emptyList<String>(), startedResolvers)
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
+    }
+
+    @Test fun `stop while permission is pending prevents a late grant from connecting`() = runTest {
+        every { VpnService.prepare(context) } returns mockk()
+        val (repository, dashboard) = startDashboard()
+        lateinit var grant: () -> Unit
+        saveAndConnectReplacement(dashboard) { grant = it }
+        runCurrent()
+        repository.disconnect()
+        grant()
+        runCurrent()
+        assertEquals(replacement.id, savedId)
+        assertEquals(emptyList<String>(), startedResolvers)
+        assertEquals(ConnectionState.Disconnected, repository.connectionState.value)
     }
 
     @Test fun `Stop cancels custom activation but the next dashboard Start uses the saved resolver`() = runTest {
@@ -384,10 +493,12 @@ class ResolverSelectionTransitionTest {
         assertEquals(ConnectionState.Error(message), dashboard.connectionState.value)
     }
 
-    private fun saveAndConnectReplacement(dashboard: DashboardViewModel) {
+    private fun saveAndConnectReplacement(
+        dashboard: DashboardViewModel, withPermission: (() -> Unit) -> Unit = { it() }
+    ) {
         coEvery { saveCustomDns(any(), any(), any(), any(), any(), any(), any()) } returns Result.success(replacement)
         dashboard.onSaveAndConnectCustomDns(
-            replacement.name, "", null, replacement.dohUrl, DnsProtocol.DOH, replacement.customBootstrapIp, false
+            replacement.name, "", null, replacement.dohUrl, DnsProtocol.DOH, replacement.customBootstrapIp, false, withPermission
         )
     }
 

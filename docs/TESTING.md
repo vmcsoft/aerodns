@@ -149,7 +149,17 @@ python3 app/src/androidTest/fixtures/startup_entry_check.py \
   --serial emulator-5558 --output /tmp/aerodns-startup.json
 ```
 
-Use `--scenario dashboard`, `speed-test` or `tile` for a focused run. The full run checks
+Use `--scenario dashboard`, `speed-test`, `tile` or `custom` for a focused run.
+The `custom` scenario (also included in `all`) needs the on-screen keyboard.
+It creates three test profiles using Google Standard DNS (8.8.8.8) and leaves them
+on the disposable emulator. It checks initial denial, Save & Connect denial,
+retry from the dashboard, direct approval from the editor and prepared activation.
+The fixture verifies each generated name appears once in saved profiles.
+A prepared request can finish after screen replacement. If permission is missing
+and the screen is no longer resumed when the save completes, return to the
+saved selection and tap Connect; the app does not launch a background prompt.
+
+The full run also checks
 cold dashboard denial, repeated denial/retry, consent followed by healthy connection,
 prepared cold dashboard startup, six seconds backgrounded, UI disconnect, speed-test
 activation denial/retry, and unprepared/prepared cold tile starts. Each cold start

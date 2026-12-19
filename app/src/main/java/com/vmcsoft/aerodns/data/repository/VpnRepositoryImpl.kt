@@ -363,7 +363,9 @@ class VpnRepositoryImpl internal constructor(
             }
             if (startIfDisconnected || vpnRequested) {
                 runConnectionRequest(connect = true) { isCurrent ->
-                    applyResolverSelection(server, protocol, isCurrent)
+                    if (commitSelection(server, protocol, isCurrent) && isCurrent()) {
+                        connectInternal(server, protocolOverride = protocol, isCurrent = isCurrent)
+                    }
                 }
             } else {
                 operationMutex.withLock { saveResolverSelection(server, protocol) }
@@ -371,29 +373,47 @@ class VpnRepositoryImpl internal constructor(
         }
     }
 
-    override suspend fun saveAndConnectResolver(
+    override suspend fun saveResolverForConnection(
         protocol: DnsProtocol,
         save: suspend () -> DnsServer?,
         onSelectionSaved: (DnsServer, DnsProtocol) -> Unit
-    ) {
+    ): (() -> Unit)? {
         invalidateSpeedTestRestoration()
-        // The user committed the save, so replacing the dashboard cannot cancel it halfway.
-        repositoryScope.async {
+        // Finish the committed save even if the screen goes away. Never hold the
+        // operation lock across Android's permission dialog.
+        return repositoryScope.async {
             val selection = ++selectionRevision
-            runConnectionRequest(connect = true) { isCurrent ->
+            runConnectionRequest<(() -> Unit)?>(connect = true) { isCurrent ->
                 val server = save()
-                if (selection != selectionRevision) return@runConnectionRequest
+                if (selection != selectionRevision) return@runConnectionRequest null
                 if (server == null) {
                     if (isCurrent() && _connectionState.value is ConnectionState.Connecting) {
                         _connectionState.value = ConnectionState.Disconnected
                     }
-                    return@runConnectionRequest
+                    return@runConnectionRequest null
                 }
-                val resolvedProtocol = server.resolveSelectedProtocol(protocol)
-                applyResolverSelection(server, resolvedProtocol, isCurrent) {
-                    // Stop cancels activation, but the selection is still the one we saved.
-                    if (selection == selectionRevision) onSelectionSaved(server, resolvedProtocol)
+                val resolved = server.resolveSelectedProtocol(protocol)
+                if (!commitSelection(server, resolved, isCurrent) || selection != selectionRevision) {
+                    return@runConnectionRequest null
                 }
+                // Stop cancels activation, but the selection is still the one we saved.
+                onSelectionSaved(server, resolved)
+                if (!isCurrent()) return@runConnectionRequest null
+                // An already authorized connection belongs to the committed request,
+                // not the lifetime of the screen that submitted the editor.
+                if (isVpnPrepared()) {
+                    connectInternal(server, protocolOverride = resolved, isCurrent = isCurrent)
+                    return@runConnectionRequest null
+                }
+                val activate: () -> Unit = {
+                    repositoryScope.launch {
+                        // Starting a connection advances the operation, consuming this action.
+                        if (isCurrent() && selection == selectionRevision) {
+                            requestConnection { server to resolved }
+                        }
+                    }
+                }
+                activate
             }
         }.await()
     }
@@ -406,18 +426,14 @@ class VpnRepositoryImpl internal constructor(
         false
     }
 
-    private suspend fun applyResolverSelection(
-        server: DnsServer, protocol: DnsProtocol, isCurrent: () -> Boolean,
-        onSelectionSaved: () -> Unit = {}
-    ) {
-        if (!saveResolverSelection(server, protocol)) {
-            if (isCurrent() && _connectionState.value !is ConnectionState.Connected) {
-                _connectionState.value = ConnectionState.Error("Could not save resolver selection")
-            }
-            return
+    private suspend fun commitSelection(
+        server: DnsServer, protocol: DnsProtocol, isCurrent: () -> Boolean
+    ): Boolean {
+        if (saveResolverSelection(server, protocol)) return true
+        if (isCurrent() && _connectionState.value !is ConnectionState.Connected) {
+            _connectionState.value = ConnectionState.Error("Could not save resolver selection")
         }
-        onSelectionSaved()
-        if (isCurrent()) connectInternal(server, protocolOverride = protocol, isCurrent = isCurrent)
+        return false
     }
 
     private suspend fun <T> runConnectionRequest(

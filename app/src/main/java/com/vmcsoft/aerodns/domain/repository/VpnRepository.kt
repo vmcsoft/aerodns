@@ -15,11 +15,13 @@ interface VpnRepository {
     suspend fun connectSelected(fallback: DnsServer? = null): Boolean
     suspend fun disconnect()
     fun selectResolver(server: DnsServer, protocol: DnsProtocol, startIfDisconnected: Boolean = false)
-    suspend fun saveAndConnectResolver(
+    /** Save and connect if prepared. Otherwise invoke the returned action only after VPN consent.
+     * A newer request invalidates the action. */
+    suspend fun saveResolverForConnection(
         protocol: DnsProtocol,
         save: suspend () -> DnsServer?,
         onSelectionSaved: (DnsServer, DnsProtocol) -> Unit
-    )
+    ): (() -> Unit)?
     fun invalidateSpeedTestRestoration()
     suspend fun pauseForSpeedTest(): SpeedTestPause?
     suspend fun restoreAfterSpeedTest(pause: SpeedTestPause)
