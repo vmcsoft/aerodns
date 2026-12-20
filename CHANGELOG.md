@@ -2,19 +2,17 @@
 
 Notable changes to AeroDNS are recorded here.
 
-## Unreleased
-
-- Preserve UDP replies larger than 512 bytes in experimental Standard DNS forwarding and restore TCP retry for truncated replies.
-- Stop waiting for a slow custom DoH hostname lookup when the query expires or the VPN is replaced.
-- Ask for VPN permission when needed after saving a custom resolver. If you decline, retry with Connect without saving the profile again.
-- Restore the saved DNS selection on Android Always-on startup when no active connection record exists. Retry a transient VPN failure once with the same resolver settings.
-- Let a pending VPN connection finish before Speed Test pauses it, so the selected resolver can be restored afterward.
-
 ## 1.5.5 — Release candidate
 
 - Apply the latest resolver choice when connecting or reconnecting the VPN.
 - Wait for pending resolver saves before starting a connection.
 - Improve Stop and restart reliability when saving VPN state fails.
+- After a background VPN restore, reconnect on network changes using the selected resolver and its saved settings.
+- Preserve UDP replies larger than 512 bytes in experimental Standard DNS forwarding and restore TCP retry for truncated replies.
+- Stop waiting for a slow custom DoH hostname lookup when the query expires or the VPN is replaced.
+- Ask for VPN permission when needed after saving a custom resolver. If you decline, retry with Connect without saving the profile again.
+- Restore the saved DNS selection on Android Always-on startup when no active connection record exists. Retry a transient VPN failure once with the same resolver settings.
+- Let a pending VPN connection finish before Speed Test pauses it, so the selected resolver can be restored afterward.
 
 ## 1.5.4 — Release candidate
 
