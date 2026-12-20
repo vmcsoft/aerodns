@@ -14,14 +14,26 @@
   <img alt="Android 7.0+" src="https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg" />
 </p>
 
-AeroDNS changes the device DNS resolver through Android's `VpnService` API. It is designed to route only DNS traffic, keeping ordinary application traffic on the device's underlying network.
+Choose a DNS resolver for your Android device. AeroDNS uses Android’s `VpnService`
+to route DNS queries without sending ordinary app traffic through a VPN server.
 
-## Install
+<p align="center">
+  <a href="https://play.google.com/store/apps/details?id=com.vmcsoft.aerodns"><img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" alt="Get it on Google Play" width="200" /></a>
+</p>
 
-Get the maintained app from [Google Play](https://play.google.com/store/apps/details?id=com.vmcsoft.aerodns).
-The source on `main` may be ahead of the version available to your device; see the
-[changelog](CHANGELOG.md) for version history. GitHub CI retains validation reports;
-it does not distribute signed app updates.
+[Release notes](CHANGELOG.md) · [Build from source](#build-from-source) · [Privacy](PRIVACY.md)
+
+Google Play distributes signed updates. The source on `main` may be ahead of the
+version available to your device. GitHub CI retains validation reports, not signed updates.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/01-dashboard.png" alt="Dashboard connected to Cloudflare over DoH" width="23%" />
+  <img src="docs/screenshots/02-resolver-chooser.png" alt="Saved and built-in DNS profiles" width="23%" />
+  <img src="docs/screenshots/03-standard-editor.png" alt="Custom Standard DNS addresses" width="23%" />
+  <img src="docs/screenshots/04-doh-editor.png" alt="Custom DoH endpoint and optional bootstrap IP" width="23%" />
+</p>
 
 ## Features
 
@@ -35,11 +47,13 @@ it does not distribute signed app updates.
 - OLED-friendly Jetpack Compose interface
 - No ads, analytics, accounts, or VMCSoft-operated DNS servers
 
-## How it works
+## Choosing a DNS mode
 
-For standard DNS, AeroDNS establishes a VPN interface with the selected DNS servers and no default route for normal application traffic.
-
-For DoH, the app exposes a virtual DNS address at `10.0.0.1`, routes only that address into the VPN interface, and forwards DNS packets to the selected HTTPS resolver through protected sockets on the underlying network.
+- **Standard DNS** gives Android your selected DNS server addresses. AeroDNS
+  does not encrypt these queries or set a default VPN route for app traffic.
+- **DNS-over-HTTPS (DoH)** encrypts queries between AeroDNS and your chosen
+  HTTPS resolver. AeroDNS routes only the virtual DNS address (`10.0.0.1`)
+  into the VPN and uses protected sockets on the underlying network.
 
 > [!IMPORTANT]
 > AeroDNS is a DNS changer, not an anonymity service or a full-tunnel VPN. Your selected DNS provider can observe your DNS queries, and non-DNS traffic does not pass through AeroDNS.
@@ -64,19 +78,25 @@ affect behavior. See [Testing](docs/TESTING.md) for the validation scope.
 
 ## Always-on VPN
 
-Save a resolver and protocol before enabling Android Always-on VPN. If Android
-starts AeroDNS without a previous connection record, it tries that saved choice.
-If the profile is missing or unsupported, open AeroDNS and select a valid one;
-the app does not substitute a different provider or protocol. A transient
-failure can trigger one retry with the exact connection settings. If it fails
-again, the next Android Always-on start uses the saved selection.
-
+Save a resolver and protocol before enabling Android Always-on VPN.
 When Android Always-on VPN is selected, turn it off in Android VPN settings before
 disconnecting or running a speed test. You can still choose another DNS resolver.
 Leave **Block connections without VPN** off: AeroDNS routes DNS only, so this Android
 option blocks ordinary app traffic. If AeroDNS cannot read the Android VPN settings,
 it directs you there to manage the connection. Android 7–9 compatibility uses system
 settings that may differ on manufacturer builds; broader device validation remains open.
+
+### Always-on recovery in the 1.5.5 release candidate
+
+These changes are not part of 1.5.4:
+
+- **Restore the saved selection.** If Android starts AeroDNS without a previous
+  connection record, AeroDNS tries the saved resolver and protocol. If the
+  profile is missing or unsupported, open AeroDNS and select a valid one.
+  AeroDNS does not substitute another provider or protocol.
+- **Retry once.** After a transient VPN failure, AeroDNS can retry once with
+  the same connection settings. If the retry fails, AeroDNS uses the saved
+  selection the next time Android starts it in Always-on mode.
 
 ## Build from source
 
@@ -92,15 +112,20 @@ cd aerodns
 ./gradlew assembleDebug
 ```
 
-Install a connected-device build:
+**Already have AeroDNS from Google Play?** Use the
+[isolated validation package](docs/TESTING.md#isolated-validation-package)
+to install a separate debug app alongside it. Keep the Gradle init script in a
+private temporary directory. Decline any prompt to uninstall the Play app and
+never clear its data to install a debug build.
 
-```bash
-./gradlew installDebug
-```
+Prefer a disposable emulator for VPN tests. Android allows only one active VPN
+per user, so connecting the validation app can disconnect your usual VPN.
+If the Play app is set as Always-on, use a separate emulator or, on a test
+device you manage, turn off Always-on before testing and restore it afterward.
 
-This uses the production application ID with a debug key and cannot update the
-Play-signed installation. Use the [isolated validation package](docs/TESTING.md#isolated-validation-package)
-to keep a development build alongside the Play app without removing its data.
+If your only connected device is a disposable emulator without the Play app,
+you can run `./gradlew installDebug`. This uses the production application ID
+with a debug key and cannot update a Play-signed installation.
 
 Run the local test suite:
 
@@ -132,3 +157,5 @@ By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 Copyright 2026 VMCSoft and AeroDNS contributors.
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+Google Play and the Google Play logo are trademarks of Google LLC.
