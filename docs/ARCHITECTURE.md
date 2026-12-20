@@ -48,6 +48,19 @@ This routing invariant prevents AeroDNS from becoming an accidental full-tunnel 
 
 Custom DoH uses an explicit bootstrap IP when configured. Otherwise the endpoint hostname is resolved through a non-VPN Android network, and HTTPS sockets bind locally, receive VPN protection, then bind to that network before connecting. This avoids discovery through the virtual resolver; the underlying network's DNS can see the endpoint hostname.
 
+Android's blocking hostname lookup can outlive its caller. URL-only DoH queries
+share an in-flight lookup only for the same hostname and Android network. A new
+network can resolve that hostname independently. Completed answers are not cached
+by the app. Each caller waits at most its discovery timeout, subject to the shorter
+remaining packet and overall deadlines. Cancellation stops that caller from
+starting HTTPS without cancelling discovery for other callers.
+
+Forwarding, health checks and Speed Test share a process-wide limit of eight
+outstanding lookups. When full, callers retry admission once after 50 ms within
+the same deadline, then report discovery busy. There is no queue of pending OS
+lookups. Eight distinct stalled lookups can block new discovery until one ends;
+explicit bootstrap IPs bypass this limit.
+
 DoH reuses at most eight HTTP clients per transport, evicting the least recently used
 entry and closing its idle connections when full. Keys include endpoint/network,
 timeout, socket protector and certificate policy. A changed endpoint or protector

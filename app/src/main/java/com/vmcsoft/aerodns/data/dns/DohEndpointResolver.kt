@@ -21,6 +21,9 @@ data class DohEndpoint(
 class DohEndpointResolver @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
+    internal suspend fun discover(hostname: String): DohEndpoint =
+        discovery.lookup(underlay(), hostname)
+
     fun resolve(hostname: String, endpointAddresses: List<String>): DohEndpoint {
         if (endpointAddresses.isNotEmpty()) {
             // Built-in provider addresses and explicit custom bootstrap IPs are endpoint
@@ -34,14 +37,18 @@ class DohEndpointResolver @Inject constructor(
             return DohEndpoint(hostname, addresses)
         }
 
+        return resolveOnNetwork(underlay(), hostname)
+    }
+
+    private fun underlay(): Network {
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = selectUnderlyingNetwork(manager)
+        return selectUnderlyingNetwork(manager)
             ?: throw UnknownHostException("No underlying network available for DoH endpoint discovery")
-        // Network.getAllByName bypasses the process/default VPN resolver. Resolve on
-        // every request; Android owns its per-network DNS cache, not a permanent app cache.
-        val addresses = network.getAllByName(hostname).toList()
-        if (addresses.isEmpty()) throw UnknownHostException("No addresses for DoH endpoint")
-        return DohEndpoint(hostname, addresses, network)
+    }
+
+    private companion object {
+        // Shared across service instances, health probes and speed tests.
+        val discovery = DohDiscovery()
     }
 
     private fun selectUnderlyingNetwork(manager: ConnectivityManager): Network? {
@@ -67,4 +74,10 @@ class DohEndpointResolver @Inject constructor(
             it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }?.first ?: candidates.firstOrNull()?.first
     }
+}
+
+internal fun resolveOnNetwork(network: Network, hostname: String): DohEndpoint {
+    val addresses = network.getAllByName(hostname).toList()
+    if (addresses.isEmpty()) throw UnknownHostException("No addresses for DoH endpoint")
+    return DohEndpoint(hostname, addresses, network)
 }
