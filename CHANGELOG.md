@@ -2,7 +2,7 @@
 
 Notable changes to AeroDNS are recorded here.
 
-## 1.5.5 — Release candidate
+## [1.5.5] — 2026-12-20
 
 - Apply the latest resolver choice when connecting or reconnecting the VPN.
 - Wait for pending resolver saves before starting a connection.
@@ -89,5 +89,6 @@ Notable changes to AeroDNS are recorded here.
 
 - Initial release with DNS-only VPN routing, speed testing, custom resolvers, and network monitoring.
 
+[1.5.5]: https://github.com/vmcsoft/aerodns/releases/tag/v1.5.5
 [1.5.4]: https://github.com/vmcsoft/aerodns/tree/v1.5.4
 [1.5.2]: https://github.com/vmcsoft/aerodns/releases/tag/v1.5.2
