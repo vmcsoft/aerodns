@@ -1,17 +1,23 @@
 package com.vmcsoft.aerodns.data.dns
 
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TcpDnsTransportTest {
 
     @Test
-    fun `query returns error when socket protection fails`() = runTest {
+    fun `query protects a bound unconnected socket and stops on protection failure`() = runTest {
         val transport = TcpDnsTransport().apply {
             socketProtector = object : DnsSocketProtector {
                 override fun protect(socket: java.net.DatagramSocket): Boolean = true
-                override fun protect(socket: java.net.Socket): Boolean = false
+                override fun protect(socket: java.net.Socket): Boolean {
+                    assertTrue(socket.isBound)
+                    assertFalse(socket.isConnected)
+                    return false
+                }
             }
         }
 
@@ -21,6 +27,6 @@ class TcpDnsTransportTest {
             timeoutMs = 100
         )
 
-        assertTrue(result is DnsTransportResult.Error)
+        assertEquals(DnsTransportResult.Error("Failed to protect DNS TCP socket from VPN"), result)
     }
 }
