@@ -86,9 +86,7 @@ option blocks ordinary app traffic. If AeroDNS cannot read the Android VPN setti
 it directs you there to manage the connection. Android 7–9 compatibility uses system
 settings that may differ on manufacturer builds; broader device validation remains open.
 
-### Always-on recovery in the 1.5.5 release candidate
-
-These changes are not part of 1.5.4:
+### Always-on recovery since 1.5.5
 
 - **Restore the saved selection.** If Android starts AeroDNS without a previous
   connection record, AeroDNS tries the saved resolver and protocol. If the
