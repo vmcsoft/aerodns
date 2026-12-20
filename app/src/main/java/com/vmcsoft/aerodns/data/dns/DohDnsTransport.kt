@@ -7,6 +7,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
@@ -63,7 +65,19 @@ class DohDnsTransport @Inject constructor(
                     }
 
                     val bootstrapAddresses = buildBootstrapAddresses(upstreamAddresses, customBootstrapIp)
-                    val endpoint = endpointResolver.resolve(url.host, bootstrapAddresses)
+                    val endpoint = if (bootstrapAddresses.isEmpty()) {
+                        val discovered = withTimeoutOrNull(timeoutMs.toLong()) {
+                            endpointResolver.discover(url.host)
+                        }
+                        if (discovered == null) {
+                            DnsDiagnosticLog.w(TAG, "doh_query_timeout kind=discovery timeoutMs=$timeoutMs")
+                            return@withTimeout DnsTransportResult.Timeout
+                        }
+                        discovered
+                    } else {
+                        endpointResolver.resolve(url.host, bootstrapAddresses)
+                    }
+                    ensureActive()
 
                     DnsDiagnosticLog.d(
                         TAG,
@@ -100,6 +114,9 @@ class DohDnsTransport @Inject constructor(
                 DnsTransportResult.Timeout
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DiscoveryBusyException) {
+                DnsDiagnosticLog.w(TAG, "doh_query_error kind=discovery_busy")
+                DnsTransportResult.Error("DoH endpoint discovery busy")
             } catch (e: SocketTimeoutException) {
                 DnsDiagnosticLog.w(TAG, "doh_query_timeout kind=socket message=${e.message}")
                 DnsTransportResult.Timeout

@@ -1,6 +1,8 @@
 package com.vmcsoft.aerodns.data.dns
 
 import android.net.Network
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -217,7 +219,7 @@ class DohDnsTransportTest {
     fun `URL-only query uses discovered endpoint and keeps original HTTPS hostname`() = runTest {
         val resolver = mockk<DohEndpointResolver>()
         val endpoint = endpoint("dns.google", "8.8.8.8")
-        every { resolver.resolve("dns.google", emptyList()) } returns endpoint
+        coEvery { resolver.discover("dns.google") } returns endpoint
         val callFactory = FakeCallFactory(responsePayload = byteArrayOf(1, 2, 3))
         val transport = DohDnsTransport(resolver).apply {
             callFactoryBuilder = { actualEndpoint, _, _ ->
@@ -230,13 +232,13 @@ class DohDnsTransportTest {
 
         assertTrue(result is DnsTransportResult.Success)
         assertEquals("dns.google", callFactory.request!!.url.host)
-        verify(exactly = 1) { resolver.resolve("dns.google", emptyList()) }
+        coVerify(exactly = 1) { resolver.discover("dns.google") }
     }
 
     @Test
     fun `endpoint discovery failure does not start an HTTPS request or substitute provider`() = runTest {
         val resolver = mockk<DohEndpointResolver>()
-        every { resolver.resolve(any(), any()) } throws UnknownHostException("unavailable")
+        coEvery { resolver.discover(any()) } throws UnknownHostException("unavailable")
         val transport = DohDnsTransport(resolver).apply {
             callFactoryBuilder = { _, _, _ -> throw AssertionError("Must not connect") }
         }
