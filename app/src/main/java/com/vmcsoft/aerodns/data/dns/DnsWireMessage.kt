@@ -1,8 +1,6 @@
 package com.vmcsoft.aerodns.data.dns
 
 object DnsWireMessage {
-    const val DEFAULT_RESPONSE_BUFFER_SIZE = 512
-
     fun isQuery(payload: ByteArray): Boolean =
         payload.size >= DNS_HEADER_SIZE && readShort(payload, 2) and DNS_RESPONSE_FLAG == 0
 

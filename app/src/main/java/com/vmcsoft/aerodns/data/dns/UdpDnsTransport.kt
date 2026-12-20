@@ -16,7 +16,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class UdpDnsTransport @Inject constructor() : DnsTransport {
+class UdpDnsTransport internal constructor(private val port: Int) : DnsTransport {
+
+    @Inject constructor() : this(DNS_PORT)
 
     var socketProtector: DnsSocketProtector = NoopDnsSocketProtector
 
@@ -39,8 +41,8 @@ class UdpDnsTransport @Inject constructor() : DnsTransport {
                         }
 
                         socket.soTimeout = timeoutMs
-                        val request = DatagramPacket(payload, payload.size, address, DNS_PORT)
-                        val responseBuffer = ByteArray(DnsWireMessage.DEFAULT_RESPONSE_BUFFER_SIZE)
+                        val request = DatagramPacket(payload, payload.size, address, port)
+                        val responseBuffer = ByteArray(UDP_RECEIVE_CAPACITY)
                         val response = DatagramPacket(responseBuffer, responseBuffer.size)
 
                         val startTime = System.nanoTime()
@@ -70,5 +72,9 @@ class UdpDnsTransport @Inject constructor() : DnsTransport {
 
     private companion object {
         private const val DNS_PORT = 53
+
+        // DatagramSocket silently clips oversized datagrams without setting DNS TC.
+        // Cover the full 16-bit UDP length, including replies from IPv6 upstreams.
+        private const val UDP_RECEIVE_CAPACITY = 65_535
     }
 }

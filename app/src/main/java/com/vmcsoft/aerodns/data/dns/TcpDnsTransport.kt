@@ -33,6 +33,8 @@ class TcpDnsTransport @Inject constructor() : DnsTransport {
             try {
                 withTimeout(overallTimeoutMs) {
                     Socket().use { socket ->
+                        // Android needs a live descriptor for VpnService.protect before connect.
+                        socket.bind(InetSocketAddress(0))
                         if (!socketProtector.protect(socket)) {
                             return@withTimeout DnsTransportResult.Error("Failed to protect DNS TCP socket from VPN")
                         }

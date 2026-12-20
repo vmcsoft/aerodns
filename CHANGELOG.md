@@ -4,6 +4,7 @@ Notable changes to AeroDNS are recorded here.
 
 ## Unreleased
 
+- Preserve UDP replies larger than 512 bytes in experimental Standard DNS forwarding and restore TCP retry for truncated replies.
 - Stop waiting for a slow custom DoH hostname lookup when the query expires or the VPN is replaced.
 - Ask for VPN permission when needed after saving a custom resolver. If you decline, retry with Connect without saving the profile again.
 - Restore the saved DNS selection on Android Always-on startup when no active connection record exists. Retry a transient VPN failure once with the same resolver settings.

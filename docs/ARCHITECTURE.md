@@ -46,6 +46,13 @@ This routing invariant prevents AeroDNS from becoming an accidental full-tunnel 
 - HTTPS using OkHttp for DoH
 - A hidden DoT transport retained for development but not exposed in the interface
 
+Experimental Standard forwarding receives a full UDP datagram rather than
+assuming the classic 512-byte DNS limit. If the resolver sets the truncation
+bit, AeroDNS retries the query over TCP to the same address. The TCP socket
+binds locally before VPN protection and connects only after protection succeeds.
+The client-facing TUN path still handles IPv4 UDP, not TCP. Normal Standard
+routing remains Android-managed.
+
 Custom DoH uses an explicit bootstrap IP when configured. Otherwise the endpoint hostname is resolved through a non-VPN Android network, and HTTPS sockets bind locally, receive VPN protection, then bind to that network before connecting. This avoids discovery through the virtual resolver; the underlying network's DNS can see the endpoint hostname.
 
 Android's blocking hostname lookup can outlive its caller. URL-only DoH queries
